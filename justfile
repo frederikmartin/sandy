@@ -27,9 +27,9 @@ lint:
 fmt:
     bun x biome check --write .
 
-# Check all shell scripts
+# Check all shell scripts that Git does not ignore
 shellcheck:
-    find . -path ./node_modules -prune -o -type f -name '*.sh' -print0 | xargs -0 -r shellcheck
+    git ls-files -z --cached --others --exclude-standard -- '*.sh' | xargs -0 -r shellcheck
 
 # Run the unit tests
 test *args:
