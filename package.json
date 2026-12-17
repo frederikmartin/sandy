@@ -1,0 +1,16 @@
+{
+  "name": "sandy",
+  "version": "0.0.0",
+  "description": "Start OpenCode in a fresh microsandbox microVM for each session",
+  "private": true,
+  "type": "module",
+  "packageManager": "bun@1.4.5",
+  "bin": {
+    "sandy": "src/cli.ts"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.11",
+    "@types/bun": "1.4.5",
+    "typescript": "7.0.2"
+  }
+}

@@ -1,0 +1,11 @@
+# Tool versions for sandy. Keep every version exact.
+# Update a version here, then run `mise lock` and `just setup`.
+
+[tools]
+bun = "1.4.5"
+just = "1.59.0"
+microsandbox = "0.8.5"
+shellcheck = "0.12.0"
+
+[settings]
+lockfile = true
