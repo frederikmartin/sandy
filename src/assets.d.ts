@@ -1,0 +1,13 @@
+// Bun embeds these files as text: import x from "../base/file.sh" with { type: "text" }.
+declare module "*.sh" {
+  const text: string;
+  export default text;
+}
+declare module "*.conf" {
+  const text: string;
+  export default text;
+}
+declare module "*.asc" {
+  const text: string;
+  export default text;
+}

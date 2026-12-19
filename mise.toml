@@ -2,7 +2,7 @@
 # Update a version here, then run `mise lock` and `just setup`.
 
 [tools]
-bun = "1.4.5"
+bun = "1.5.0"
 just = "1.59.0"
 microsandbox = "0.8.5"
 shellcheck = "0.12.0"
