@@ -262,6 +262,8 @@ function dryRunText(plan: SessionPlan, tty: boolean): string {
       const s = plan.config.secrets[name];
       return `#   ${name} from ${s?.source}, to ${s?.hosts.join(", ")} (${s?.headers.join(", ")})`;
     }),
+    `# Instructions: ${plan.instructions.length === 0 ? "none" : "(read-only)"}`,
+    ...plan.instructions.map((f) => `#   ${f.entry} -> ${f.target}`),
     `# Run dir:  ${plan.runDir}`,
     "",
     `# ---- ${plan.sandboxfilePath}`,
@@ -298,6 +300,7 @@ async function session(args: readonly string[], io: Io, ctx: Context): Promise<n
       dependencyDirs: scan.dependencyDirs,
       emptyFile: await ensureEmptyFile(paths.share),
     });
+    for (const warning of plan.warnings) io.err(`sandy: warning: ${warning}\n`);
     if (parsed.dryRun) {
       await writeRunFiles(plan, ctx.tty);
       io.out(dryRunText(plan, ctx.tty));

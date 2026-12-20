@@ -4,7 +4,7 @@ import { join, relative } from "node:path";
 import managedConfig from "../base/managed-config.jsonc" with { type: "text" };
 import { type BackupRecord, backupWorkspace } from "./backup.ts";
 import { BUILD_ROOT_DISK, EMBEDDED_BASE, type SnapshotRef, snapshotRef } from "./base.ts";
-import { ConfigError, type SessionConfig, sizeBytes } from "./config.ts";
+import { ConfigError, type InstructionFile, type SessionConfig, sizeBytes } from "./config.ts";
 import type { LoadedSession } from "./load.ts";
 import { acquireLock } from "./lock.ts";
 import { formatMsb, msb, msbCommand, msbRun } from "./msb.ts";
@@ -85,6 +85,10 @@ export interface SessionPlan {
   /** --secret flags of all configured secrets, and the violation action */
   secretArgs: string[];
   rmArgs: string[];
+  /** Host instruction files that exist, with their read-only place in the VM */
+  instructions: InstructionFile[];
+  /** Problems that do not stop the session, for example a missing instruction file */
+  warnings: string[];
 }
 
 export interface PlanOptions {
@@ -162,6 +166,31 @@ export function rootDiskArgs(rootDisk: string): string[] {
   return want > built ? ["--root-disk", rootDisk] : [];
 }
 
+/**
+ * The instruction files that exist. A symbolic link (for example into a dotfiles repository)
+ * is resolved, because the mount needs the file itself. A missing file gives a warning.
+ */
+export async function resolveInstructions(
+  files: readonly InstructionFile[],
+): Promise<{ instructions: InstructionFile[]; warnings: string[] }> {
+  const instructions: InstructionFile[] = [];
+  const warnings: string[] = [];
+  for (const f of files) {
+    const real = await realpath(f.source).catch(() => undefined);
+    if (real === undefined) {
+      warnings.push(
+        `the instruction file ${f.entry} does not exist. The session starts without it.`,
+      );
+      continue;
+    }
+    if (!(await lstat(real)).isFile()) {
+      throw new ConfigError(`instructions: ${f.entry} is not a file`);
+    }
+    instructions.push({ ...f, source: real });
+  }
+  return { instructions, warnings };
+}
+
 /** Plan a session from the loaded config. This function does not change files. */
 export async function planSession(
   loaded: LoadedSession,
@@ -194,6 +223,7 @@ export async function planSession(
   if (masks.length > 0 && !options.emptyFile)
     throw new Error("planSession: masks need the empty file");
   const rw = config.workspace.mode === "rw";
+  const { instructions, warnings } = await resolveInstructions(config.instructions);
   // rw mode: the protected paths are read-only, and each dependency folder gets an empty
   // VM-only disk volume. In ro mode, the whole workspace is read-only anyway.
   const protectedPaths = rw ? [...(options.protectedPaths ?? [])] : [];
@@ -229,6 +259,16 @@ export async function planSession(
       readonly: true,
       nodev: true,
     },
+    // Your global instruction files, read-only, at the same place in the home directory.
+    ...instructions.map(
+      (f): Mount => ({
+        type: "bind",
+        source: f.source,
+        target: f.target,
+        readonly: true,
+        nodev: true,
+      }),
+    ),
   ];
 
   const sandboxfilePath = join(runDir, "Sandboxfile.yaml");
@@ -286,6 +326,8 @@ export async function planSession(
     secretNames,
     secretArgs,
     rmArgs: ["rm", "-f", project.sandboxName],
+    instructions,
+    warnings,
   };
 }
 
@@ -365,7 +407,9 @@ export async function writeRunFiles(plan: SessionPlan, tty: boolean): Promise<vo
 
 export function startLine(plan: SessionPlan): string {
   const allow = plan.network.allowed.join(", ") || "nothing";
-  return `sandy: ${plan.config.workspace.mode} session in ${plan.project.root} (${plan.project.sandboxName}), ${plan.masks.length} masks, network: ${allow}`;
+  const n = plan.instructions.length;
+  const instructions = n === 0 ? "" : `${n} instruction ${n === 1 ? "file" : "files"}, `;
+  return `sandy: ${plan.config.workspace.mode} session in ${plan.project.root} (${plan.project.sandboxName}), ${plan.masks.length} masks, ${instructions}network: ${allow}`;
 }
 
 /** Exit code when sandy stopped the sandbox because a masked path changed on the host */

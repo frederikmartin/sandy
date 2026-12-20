@@ -3,6 +3,7 @@ import {
   applyProject,
   ConfigError,
   expandHome,
+  instructionFiles,
   mergeGlobal,
   parseDefaults,
   parseGlobalConfig,
@@ -165,5 +166,51 @@ describe("session config", () => {
     expect(expandHome("~/a", "/h")).toBe("/h/a");
     expect(expandHome("/abs", "/h")).toBe("/abs");
     expect(() => expandHome("rel/a", "/h")).toThrow(ConfigError);
+  });
+});
+
+describe("instruction files", () => {
+  test("none by default", () => {
+    expect(defaults.instructions).toEqual([]);
+    expect(toSessionConfig(defaults, {}, {}, "/home/me").instructions).toEqual([]);
+  });
+
+  test("each file goes to the same place in the home directory of the VM", () => {
+    expect(
+      instructionFiles(
+        ["~/.claude/CLAUDE.md", "/home/me/.config/opencode/AGENTS.md", "~/.claude/CLAUDE.md"],
+        "/home/me",
+      ),
+    ).toEqual([
+      {
+        entry: "~/.claude/CLAUDE.md",
+        source: "/home/me/.claude/CLAUDE.md",
+        target: "/home/node/.claude/CLAUDE.md",
+      },
+      {
+        entry: "/home/me/.config/opencode/AGENTS.md",
+        source: "/home/me/.config/opencode/AGENTS.md",
+        target: "/home/node/.config/opencode/AGENTS.md",
+      },
+    ]);
+  });
+
+  test("only Markdown files in the home directory, not in the plan directory", () => {
+    expect(() => instructionFiles(["/etc/motd.md"], "/home/me")).toThrow(
+      "must be in your home directory",
+    );
+    expect(() => instructionFiles(["~/../other/x.md"], "/home/me")).toThrow(
+      "must be in your home directory",
+    );
+    expect(() => instructionFiles(["~/.ssh/id_ed25519"], "/home/me")).toThrow(
+      "only Markdown files",
+    );
+    expect(() => instructionFiles(["~/.opencode/plan/x.md"], "/home/me")).toThrow("plan directory");
+  });
+
+  test("the global config sets the list, a project config cannot", () => {
+    const g = parseGlobalConfig("g", '{ "instructions": ["~/.claude/CLAUDE.md"] }');
+    expect(mergeGlobal(defaults, g).instructions).toEqual(["~/.claude/CLAUDE.md"]);
+    expect(() => parseProjectConfig("p", '{ "instructions": ["~/x.md"] }')).toThrow(ConfigError);
   });
 });

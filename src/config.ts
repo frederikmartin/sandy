@@ -3,7 +3,7 @@
 // the rules less strict need an approval by hash (see approvals.ts).
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { z } from "zod";
 import defaultsText from "../defaults/config.jsonc" with { type: "text" };
 import presetsText from "../defaults/presets.jsonc" with { type: "text" };
@@ -80,6 +80,9 @@ export type Presets = z.infer<typeof PresetsSchema>;
 const Base = z.strictObject({ snapshot: text.optional(), checkpoint: text.optional() });
 const Plans = z.strictObject({ hostDir: text });
 
+/** Instruction files of the host (Markdown) that the VM gets read-only. */
+const Instructions = z.array(text);
+
 /** The complete config. The embedded defaults must match it. */
 const FullConfig = z.strictObject({
   base: Base.optional(),
@@ -91,6 +94,7 @@ const FullConfig = z.strictObject({
   secrets: z.record(secretName, GlobalSecret),
   env: z.record(envName, z.string()),
   plans: Plans,
+  instructions: Instructions,
 });
 
 /** The global config: the same structure, every key optional. */
@@ -103,6 +107,7 @@ const GlobalConfig = z.strictObject({
   secrets: z.record(secretName, GlobalSecret).optional(),
   env: z.record(envName, z.string()).optional(),
   plans: Plans.partial().optional(),
+  instructions: Instructions.optional(),
 });
 
 /** The built-in presets (defaults/presets.jsonc). */
@@ -157,6 +162,46 @@ export interface SessionConfig {
   secrets: Record<string, SecretSpec>;
   env: Record<string, string>;
   plans: { hostDir: string };
+  /** Host instruction files and their read-only place in the home directory of the VM */
+  instructions: InstructionFile[];
+}
+
+/** The home directory of the sandbox user in the VM */
+export const GUEST_HOME = "/home/node";
+
+export interface InstructionFile {
+  /** The entry in the config, for messages */
+  entry: string;
+  /** The host path (after ~ expansion) */
+  source: string;
+  /** The same path, relative to the home directory, in the VM */
+  target: string;
+}
+
+/**
+ * Map the instruction files of the host to the same place in the home directory of the VM, so
+ * that OpenCode and Claude Code find them as on the host (for example ~/.claude/CLAUDE.md).
+ * Only Markdown files in the home directory are allowed: the list must not expose other files.
+ */
+export function instructionFiles(entries: readonly string[], home: string): InstructionFile[] {
+  const result: InstructionFile[] = [];
+  for (const entry of entries) {
+    const fail = (reason: string): never => {
+      throw new ConfigError(`instructions: ${entry}: ${reason}`);
+    };
+    const source = expandHome(entry, home);
+    const rel = relative(home, source);
+    if (rel === "" || rel.startsWith("..") || isAbsolute(rel))
+      fail("the file must be in your home directory");
+    if (!rel.endsWith(".md")) fail("only Markdown files (.md) are allowed");
+    if (rel === ".opencode/plan" || rel.startsWith(".opencode/plan/")) {
+      fail("the plan directory has its own mount");
+    }
+    const target = `${GUEST_HOME}/${rel.split(sep).join("/")}`;
+    if (result.some((f) => f.target === target)) continue;
+    result.push({ entry, source, target });
+  }
+  return result;
 }
 
 export class ConfigError extends Error {
@@ -242,6 +287,7 @@ export function mergeGlobal(defaults: FullConfigData, global: GlobalConfigData):
     secrets: { ...defaults.secrets, ...global.secrets },
     env: { ...defaults.env, ...global.env },
     plans: { ...defaults.plans, ...stripUndefined(global.plans) },
+    instructions: global.instructions ?? defaults.instructions,
   };
 }
 
@@ -320,5 +366,6 @@ export function toSessionConfig(
     secrets: structuredClone(config.secrets),
     env: { ...config.env },
     plans: { hostDir: expandHome(config.plans.hostDir, home) },
+    instructions: instructionFiles(config.instructions, home),
   };
 }

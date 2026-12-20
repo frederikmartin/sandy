@@ -29,6 +29,21 @@ const CODE_FILES: ReadonlySet<string> = new Set([
   "pyproject.toml",
 ]);
 
+/**
+ * Instructions for agents (by name, at any depth). An agent on the host reads them later, so a
+ * prompt injection can put instructions into them. They stay writable: you often want the agent
+ * to update them.
+ */
+const INSTRUCTION_FILES: ReadonlySet<string> = new Set([
+  "AGENTS.md",
+  "CLAUDE.md",
+  "CLAUDE.local.md",
+  "GEMINI.md",
+  ".cursorrules",
+  ".windsurfrules",
+  "copilot-instructions.md",
+]);
+
 /** Show at most this number of package lines for each file. */
 const MAX_PACKAGE_LINES = 40;
 
@@ -48,7 +63,7 @@ export interface PreState {
 const sha = (data: string | Uint8Array) => createHash("sha256").update(data).digest("hex");
 
 function tracked(name: string): boolean {
-  return CODE_FILES.has(name) || isDependencyFile(name);
+  return CODE_FILES.has(name) || INSTRUCTION_FILES.has(name) || isDependencyFile(name);
 }
 
 /** The code and dependency files of the workspace. The skipped folders are not entered. */
@@ -188,6 +203,16 @@ export async function buildReport(input: ReportInput): Promise<string | undefine
           "Files that run code on the host (review them before you run anything):",
           ...code,
         ]);
+    }
+
+    // Instructions for agents on the host.
+    const instructions = fileChanges.filter((c) => INSTRUCTION_FILES.has(basename(c.rel)));
+    if (instructions.length > 0) {
+      sections.push([
+        "Agent instruction files (an agent on the host reads them later):",
+        ...instructions.map((c) => `  ! ${c.rel} (${c.kind})`),
+        "  A prompt injection can put instructions into them. Read the diff before an agent on the host uses them.",
+      ]);
     }
 
     // Dependencies, package by package.

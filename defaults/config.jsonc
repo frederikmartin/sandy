@@ -34,5 +34,9 @@
     "DISABLE_AUTOUPDATER": "1"
   },
   // Plan files of each project go to <hostDir>/<project-id> on the host.
-  "plans": { "hostDir": "~/.opencode/plan" }
+  "plans": { "hostDir": "~/.opencode/plan" },
+  // Your global instruction files (Markdown, in your home directory). Each one appears
+  // read-only at the same place in the home directory of the VM, for example
+  // ["~/.claude/CLAUDE.md", "~/.config/opencode/AGENTS.md"]. A missing file is skipped.
+  "instructions": []
 }

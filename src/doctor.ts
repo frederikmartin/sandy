@@ -3,13 +3,19 @@ import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { approvalItems, approvalStatus, readApprovals } from "./approvals.ts";
 import { EMBEDDED_BASE, snapshotRef } from "./base.ts";
-import { applyProject, GLOBAL_CONFIG_FILE, toSessionConfig } from "./config.ts";
+import {
+  applyProject,
+  GLOBAL_CONFIG_FILE,
+  type InstructionFile,
+  toSessionConfig,
+} from "./config.ts";
 import { loadGlobal, loadProjectConfig } from "./load.ts";
 import { liveOwner } from "./lock.ts";
 import { msbCommand, msbRun } from "./msb.ts";
 import type { SandyPaths } from "./paths.ts";
 import { resolveProject } from "./project.ts";
 import { readSource, type SecretContext } from "./secrets.ts";
+import { resolveInstructions } from "./session.ts";
 
 export type Level = "ok" | "warn" | "FAIL";
 
@@ -100,11 +106,13 @@ export async function doctor(options: DoctorOptions): Promise<number> {
   // The global config and the base snapshot
   let snapshotGroup = snapshotRef(EMBEDDED_BASE).group;
   let secrets: Record<string, { source: string }> = {};
+  let instructions: InstructionFile[] = [];
   try {
     const global = await loadGlobal(paths);
     const config = toSessionConfig(global, {}, {}, options.home);
     snapshotGroup = config.base.snapshot ?? snapshotGroup;
     secrets = config.secrets;
+    instructions = config.instructions;
     const file = join(paths.config, GLOBAL_CONFIG_FILE);
     add("ok", (await exists(file)) ? `config ${file}` : `config: no ${file}, the defaults apply`);
   } catch (error) {
@@ -160,6 +168,16 @@ export async function doctor(options: DoctorOptions): Promise<number> {
     } catch (error) {
       add("warn", `secret ${name}: ${message(error)}`);
     }
+  }
+
+  // The instruction files that the VM gets read-only
+  try {
+    const resolved = await resolveInstructions(instructions);
+    for (const f of resolved.instructions)
+      add("ok", `instruction file ${f.entry} -> ${f.target} (read-only)`);
+    for (const w of resolved.warnings) add("warn", w);
+  } catch (error) {
+    add("FAIL", message(error));
   }
 
   // The project in the current directory

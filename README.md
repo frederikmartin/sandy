@@ -215,6 +215,7 @@ After an rw session, sandy prints a report and saves it in the run directory as 
 - the files that run code on the host: `Makefile`, `justfile`, `setup.py`, `build.rs`, `.envrc`, `mise.toml`, `pyproject.toml`, new or changed `scripts` in `package.json`, new executable files, and protected paths that did not exist at the start (they were writable);
 - the dependency changes, package by package, in `package.json`, `bun.lock`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `requirements*.txt`, `pyproject.toml`, `uv.lock`, `poetry.lock`, `Cargo.toml`, `Cargo.lock`, `go.mod`, `go.sum` and `Gemfile.lock`;
 - new dependency folders on the host, for example `packages/x/node_modules` in a monorepo;
+- new, changed and deleted agent instruction files at any depth: `AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md`, `GEMINI.md`, `.cursorrules`, `.windsurfrules` and `copilot-instructions.md`. An agent on the host reads them later, so a prompt injection can put instructions into them. They stay writable, because you often want the agent to update them. To make them read-only in a project, add them to `extraProtectedPaths`;
 - new, changed and deleted plan files;
 - the command to undo the session.
 
@@ -269,7 +270,41 @@ sandy mounts a managed OpenCode config at `/etc/opencode/opencode.jsonc` (from `
 - The agent cannot run `git clean`, `git reset --hard`, `git checkout --` and `git stash drop`.
 - The agent cannot edit OpenCode config files and `.sandy.jsonc`. The plan directory is the exception.
 
-Your OpenCode config, agents and skills on the host are not in the VM. The OpenCode config files in the project (`opencode.json`, `.opencode/`) are visible, and OpenCode in the VM loads them.
+The OpenCode config files in the project (`opencode.json`, `.opencode/`, `AGENTS.md`) are visible, and OpenCode in the VM loads them.
+
+### What a session does not have
+
+Every session starts empty. These items of the host are not in the VM:
+
+- your OpenCode sessions on the host. You cannot resume or continue an old session, and a sandy session is gone after the exit;
+- the state of Claude Code on the host (`~/.claude/`), for example the session transcripts;
+- your global OpenCode config (`~/.config/opencode/`): agents, commands, skills, MCP servers and plugins;
+- plans that OpenCode on the host wrote directly into `~/.opencode/plan/`. sandy mounts only the directory of the project, `~/.opencode/plan/<project ID>/`.
+
+This is intentional. Old sessions can contain secrets that an agent read on the host, or text from a prompt injection. To give a session more context:
+
+1. Put the rules of a project into `AGENTS.md` in the repository.
+2. At the end of a session, tell the agent to write a summary to `~/.opencode/plan`. The next session reads it. To use an old plan of the host, copy it into `~/.opencode/plan/<project ID>/`. `sandy --dry-run` shows the project ID.
+3. Give the VM your global instruction files (see below).
+
+### Global instruction files
+
+Your global instructions, for example `~/.claude/CLAUDE.md`, are not in the VM by default. List them in the global config:
+
+```jsonc
+// ~/.config/sandy/config.jsonc
+{ "instructions": ["~/.claude/CLAUDE.md", "~/.config/opencode/AGENTS.md"] }
+```
+
+- Each file appears read-only at the same place in the home directory of the VM. For example, `~/.claude/CLAUDE.md` becomes `/home/node/.claude/CLAUDE.md`. OpenCode then finds the files as on the host: it reads `~/.config/opencode/AGENTS.md`, or `~/.claude/CLAUDE.md` if there is no global `AGENTS.md`.
+- Only Markdown files (`.md`) in your home directory are allowed. sandy mounts only the listed files, never the directory around them.
+- sandy follows a symbolic link, for example into a dotfiles repository.
+- A missing file gives a warning, and the session starts without it.
+- Only the global config can set this list. A project config cannot.
+- The agent can read these files. Do not put secrets into them.
+- If you change an instruction file on the host during a session, the VM can lose the file or keep the old text. Start a new session after a change.
+
+`sandy doctor` and `sandy --dry-run` show the instruction files.
 
 ### Run files and exit codes
 
@@ -446,11 +481,13 @@ sandy merges the config in this order: built-in defaults, global config, approve
     }
   },
   "env": { "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1" },
-  "plans": { "hostDir": "~/.opencode/plan" }
+  "plans": { "hostDir": "~/.opencode/plan" },
+  "instructions": []                                       // your global instruction files, read-only in the VM
 }
 ```
 
 - `resources.rootDisk` cannot be smaller than the disk of the snapshot (16G).
+- `instructions`: see [Global instruction files](#global-instruction-files).
 - `resources.maxDuration`: microsandbox stops the sandbox after this time.
 - `env`: environment variables in the VM. Do not put secrets here. Use `secrets`.
 
@@ -565,7 +602,7 @@ Run `sandy test` after each update of microsandbox, OpenCode or Claude Code. mic
 15. **Sessions cannot continue after the exit.** Every session starts empty. Plan files are the only link between sessions.
 16. **Each rw session installs the dependencies again.** This takes time and needs the matching preset.
 17. **New nested dependency folders go to the host.** The session report lists them. The next rw session covers them with a VM-only volume. They contain files for Linux, so delete them if you build on the host.
-18. **Plan files can carry instructions from a prompt injection to a later session.**
+18. **Plan files and agent instruction files can carry instructions from a prompt injection to a later session.** In rw mode, `AGENTS.md`, `CLAUDE.md` and similar files are writable. The session report lists each change to them.
 19. **A host-side replacement removes a mask or a protected file mount.** Examples are an editor that saves with a rename, and `git config` on the host. sandy finds the change within about 250 ms and stops the sandbox. In this short time, the agent can read or write the path. Do not change secret files or protected files on the host during a session.
 20. **In rw mode, the agent cannot stage or commit.** Review the changes and commit on the host.
 21. **The files that the agent writes in rw mode get an extended attribute** (`user.msb.override_stat`) on the host. Git ignores it.

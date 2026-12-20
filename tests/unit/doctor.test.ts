@@ -81,6 +81,23 @@ describe("sandy doctor", () => {
     expect(r.text).toContain("sandy doctor: no problems, 1 warnings");
   });
 
+  test("shows the instruction files and warns about a missing one", async () => {
+    await mkdir(join(home, ".config/sandy"), { recursive: true });
+    await writeFile(
+      join(home, ".config/sandy/config.jsonc"),
+      JSON.stringify({ instructions: ["~/.claude/CLAUDE.md", "~/.config/opencode/AGENTS.md"] }),
+    );
+    await mkdir(join(home, ".claude"), { recursive: true });
+    await writeFile(join(home, ".claude/CLAUDE.md"), "# rules\n");
+    const r = await run();
+    expect(r.text).toContain(
+      "ok    instruction file ~/.claude/CLAUDE.md -> /home/node/.claude/CLAUDE.md (read-only)",
+    );
+    expect(r.text).toContain(
+      "warn  the instruction file ~/.config/opencode/AGENTS.md does not exist",
+    );
+  });
+
   test("a missing snapshot is a problem", async () => {
     await writeFile(join(fake, "verify-exit"), "1");
     const r = await run();

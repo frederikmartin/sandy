@@ -1,5 +1,15 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConfigError } from "../../src/config.ts";
@@ -293,6 +303,52 @@ describe("rw mode", () => {
     expect(p.protectedPaths).toEqual([]);
     expect(p.volumes).toEqual([]);
     expect(p.mounts.some((m) => m.type === "named")).toBe(false);
+  });
+});
+
+describe("instruction files", () => {
+  const withInstructions = async (entries: string[]) => {
+    const paths = sandyPaths({}, home);
+    await mkdir(paths.config, { recursive: true });
+    await writeFile(join(paths.config, "config.jsonc"), JSON.stringify({ instructions: entries }));
+    return plan();
+  };
+
+  test("mounts each existing file read-only at its place in the VM, and warns about a missing one", async () => {
+    await mkdir(join(home, ".claude"), { recursive: true });
+    await writeFile(join(home, ".claude/CLAUDE.md"), "# rules\n");
+    const p = await withInstructions(["~/.claude/CLAUDE.md", "~/.config/opencode/AGENTS.md"]);
+    expect(p.instructions.map((f) => f.target)).toEqual(["/home/node/.claude/CLAUDE.md"]);
+    expect(p.mounts).toContainEqual({
+      type: "bind",
+      source: join(home, ".claude/CLAUDE.md"),
+      target: "/home/node/.claude/CLAUDE.md",
+      readonly: true,
+      nodev: true,
+    });
+    expect(p.warnings).toEqual([
+      "the instruction file ~/.config/opencode/AGENTS.md does not exist. The session starts without it.",
+    ]);
+    expect(startLine(p)).toContain("0 masks, 1 instruction file, network:");
+  });
+
+  test("a symbolic link is resolved, a directory is an error", async () => {
+    await mkdir(join(base, "dotfiles"), { recursive: true });
+    await writeFile(join(base, "dotfiles/CLAUDE.md"), "# rules\n");
+    await mkdir(join(home, ".claude"), { recursive: true });
+    await symlink(join(base, "dotfiles/CLAUDE.md"), join(home, ".claude/CLAUDE.md"));
+    const p = await withInstructions(["~/.claude/CLAUDE.md"]);
+    expect(p.instructions[0]?.source).toBe(join(base, "dotfiles/CLAUDE.md"));
+
+    await mkdir(join(home, "dir.md"));
+    await expect(withInstructions(["~/dir.md"])).rejects.toThrow("is not a file");
+  });
+
+  test("no instruction files: no mounts, no warnings", async () => {
+    const p = await plan();
+    expect(p.instructions).toEqual([]);
+    expect(p.warnings).toEqual([]);
+    expect(startLine(p)).not.toContain("instruction");
   });
 });
 
