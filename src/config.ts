@@ -191,6 +191,14 @@ export async function readOptional(path: string): Promise<string | undefined> {
   }
 }
 
+/** Bytes of a size such as 512M or 8G (binary units, as msb uses). */
+export function sizeBytes(size: string): number {
+  const match = /^([1-9][0-9]*)([MG])$/.exec(size);
+  if (!match?.[1] || !match[2])
+    throw new ConfigError(`expected a size such as 512M or 8G, got: ${size}`);
+  return Number(match[1]) * (match[2] === "G" ? 1024 ** 3 : 1024 ** 2);
+}
+
 /** Replace a leading ~ with the home directory. The result must be absolute. */
 export function expandHome(path: string, home: string = homedir()): string {
   const expanded = path === "~" ? home : path.startsWith("~/") ? join(home, path.slice(2)) : path;

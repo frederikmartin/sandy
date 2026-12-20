@@ -116,6 +116,8 @@ export function scriptEnv(v: BaseVersions): string[] {
   ];
 }
 
+/** Root disk size of the build sandbox. A session can make the disk larger, not smaller. */
+export const BUILD_ROOT_DISK = "16G";
 export const BUILD_SANDBOX = "sandy-build";
 export const CHECK_SANDBOX = "sandy-build-check";
 const KEY_TARGET = "/etc/apt/keyrings/claude-code.asc";
@@ -146,7 +148,7 @@ export function buildSteps(files: BaseFiles, ref: SnapshotRef, keyPath: string):
         "--memory",
         "4G",
         "--root-disk",
-        "16G",
+        BUILD_ROOT_DISK,
         ...env.flatMap((e) => ["-e", e]),
         "--mkdir",
         "/etc/apt/keyrings",

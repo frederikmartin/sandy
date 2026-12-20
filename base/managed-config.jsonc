@@ -1,0 +1,45 @@
+// Managed OpenCode config inside the VM. sandy mounts it read-only at
+// /etc/opencode/opencode.jsonc. Managed settings and policies have the highest precedence,
+// and a project config cannot lift a managed policy. The agent cannot change this file.
+{
+  "$schema": "https://opencode.ai/config.json",
+  "shell": "/bin/zsh",
+  // The base snapshot pins the version.
+  "update": "disable",
+  "share": "disabled",
+  // Web search through Claude Code counts toward the Claude plan and needs only api.anthropic.com.
+  "websearch": { "provider": "claude-agent" },
+  // Only formatters that are installed in the VM can run. Nothing is downloaded.
+  "formatter": true,
+
+  // The VM is the boundary. Routine work needs no approval.
+  "permissions": [{ "action": "*", "resource": "*", "effect": "allow" }],
+
+  // Hard rules. A policy never prompts, and a project config cannot lift it.
+  "policies": [
+    // Only Claude through Claude Code. Other providers need hosts that the network blocks.
+    { "action": "provider.use", "resource": "*", "effect": "deny" },
+    { "action": "provider.use", "resource": "claude-agent", "effect": "allow" },
+
+    // rw mode: do not destroy uncommitted work in the host checkout.
+    // The read-only .git mount is the first layer; these rules are the second layer.
+    { "action": "tool.use", "resource": "shell:git clean *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git reset --hard *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git checkout -- *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git stash drop *", "effect": "deny" },
+
+    // Do not change files that OpenCode or sandy on the host load later.
+    // The read-only mounts are the first layer; these rules are the second layer.
+    { "action": "tool.use", "resource": "*:*opencode.json", "effect": "deny" },
+    { "action": "tool.use", "resource": "*:*opencode.jsonc", "effect": "deny" },
+    { "action": "tool.use", "resource": "*:*.opencode/*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*opencode.json*", "effect": "deny" },
+    { "action": "tool.use", "resource": "*:*.sandy.jsonc", "effect": "deny" },
+    // Exception: the plan files of this project (a host directory outside the workspace).
+    { "action": "tool.use", "resource": "read:*/.opencode/plan/*", "effect": "allow" },
+    { "action": "tool.use", "resource": "edit:*/.opencode/plan/*", "effect": "allow" }
+
+    // Add this again if you inject a GitHub token and allow github.com:
+    // { "action": "tool.use", "resource": "shell:git push *", "effect": "deny" }
+  ]
+}

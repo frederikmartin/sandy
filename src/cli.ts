@@ -6,14 +6,27 @@ import { parseArgs } from "node:util";
 import pkg from "../package.json" with { type: "json" };
 import { approvalItems, approvalStatus, approve, readApprovals } from "./approvals.ts";
 import { buildBase } from "./base.ts";
-import { applyProject } from "./config.ts";
-import { loadGlobal, loadProjectConfig } from "./load.ts";
+import { applyProject, type Mode } from "./config.ts";
+import { loadGlobal, loadProjectConfig, loadSession } from "./load.ts";
 import { sandyPaths } from "./paths.ts";
 import { resolveProject } from "./project.ts";
+import {
+  planSession,
+  renderCommands,
+  renderSandboxfile,
+  runSession,
+  type SessionPlan,
+  writeRunFiles,
+} from "./session.ts";
 
 const USAGE = `sandy ${pkg.version}
 
 Usage:
+  sandy [--ro | --rw] [--allow PATTERN]... [--dry-run] [-- COMMAND...]
+                                      Start a session in this project (default: read-only,
+                                      command: opencode --standalone). --allow adds a host
+                                      for this session only. --dry-run writes the run files
+                                      and prints them, but starts nothing.
   sandy build [--force] [--dry-run]   Build the base snapshot
   sandy approve                       Review and approve .sandy.jsonc of this project
   sandy --version                     Print the version
@@ -31,6 +44,8 @@ export interface Context {
   cwd: string;
   env: Record<string, string | undefined>;
   home: string;
+  /** True if stdin and stdout are a terminal */
+  tty: boolean;
 }
 
 const processIo: Io = {
@@ -39,7 +54,12 @@ const processIo: Io = {
   ask: async (question) => prompt(question),
 };
 
-const processContext = (): Context => ({ cwd: process.cwd(), env: process.env, home: homedir() });
+const processContext = (): Context => ({
+  cwd: process.cwd(),
+  env: process.env,
+  home: homedir(),
+  tty: Boolean(process.stdin.isTTY && process.stdout.isTTY),
+});
 
 const message = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
@@ -54,14 +74,102 @@ export async function main(
     io.out(`${pkg.version}\n`);
     return 0;
   }
-  if (first === undefined || first === "--help" || first === "-h") {
+  if (first === "--help" || first === "-h") {
     io.out(USAGE);
     return 0;
   }
   if (first === "build") return build(rest, io, ctx);
   if (first === "approve") return approveCommand(rest, io, ctx);
-  io.err(`sandy: unknown argument: ${first}\n\n${USAGE}`);
-  return 2;
+  return session(argv, io, ctx);
+}
+
+export interface SessionArgs {
+  mode?: Mode;
+  allow: string[];
+  dryRun: boolean;
+  command: string[];
+}
+
+/** Parse the session arguments. The command comes after --. */
+export function parseSessionArgs(args: readonly string[]): SessionArgs {
+  const { values, positionals, tokens } = parseArgs({
+    args: [...args],
+    options: {
+      ro: { type: "boolean", default: false },
+      rw: { type: "boolean", default: false },
+      allow: { type: "string", multiple: true, default: [] },
+      "dry-run": { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+    strict: true,
+    tokens: true,
+  });
+  const terminator = tokens.findIndex((t) => t.kind === "option-terminator");
+  const early = tokens.find(
+    (t, i) => t.kind === "positional" && (terminator < 0 || i < terminator),
+  );
+  if (early?.kind === "positional") {
+    throw new Error(
+      `unknown argument: ${early.value}. Put a command after --, for example: sandy -- zsh`,
+    );
+  }
+  if (values.ro && values.rw) throw new Error("use either --ro or --rw");
+  return {
+    ...(values.ro ? { mode: "ro" as const } : values.rw ? { mode: "rw" as const } : {}),
+    allow: values.allow,
+    dryRun: values["dry-run"],
+    command: positionals,
+  };
+}
+
+function dryRunText(plan: SessionPlan, tty: boolean): string {
+  return [
+    "# sandy dry run: nothing was started.",
+    `# Project:  ${plan.project.root} (${plan.project.id})`,
+    `# Mode:     ${plan.config.workspace.mode}`,
+    `# Snapshot: ${plan.snapshot.group} (checkpoint ${plan.snapshot.checkpoint})`,
+    "# Masks:    none",
+    `# Network:  allow ${plan.config.network.allow.join(", ") || "nothing"}`,
+    `# Run dir:  ${plan.runDir}`,
+    "",
+    `# ---- ${plan.sandboxfilePath}`,
+    renderSandboxfile(plan),
+    `# ---- ${plan.commandsPath}`,
+    renderCommands(plan, tty),
+  ].join("\n");
+}
+
+async function session(args: readonly string[], io: Io, ctx: Context): Promise<number> {
+  let parsed: SessionArgs;
+  try {
+    parsed = parseSessionArgs(args);
+  } catch (error) {
+    io.err(`sandy: ${message(error)}\n\n${USAGE}`);
+    return 2;
+  }
+  try {
+    const paths = sandyPaths(ctx.env, ctx.home);
+    const loaded = await loadSession({
+      cwd: ctx.cwd,
+      paths,
+      home: ctx.home,
+      flags: { ...(parsed.mode ? { mode: parsed.mode } : {}), allow: parsed.allow },
+    });
+    const plan = await planSession(loaded, {
+      stateDir: paths.state,
+      cwd: ctx.cwd,
+      command: parsed.command,
+    });
+    if (parsed.dryRun) {
+      await writeRunFiles(plan, ctx.tty);
+      io.out(dryRunText(plan, ctx.tty));
+      return 0;
+    }
+    return await runSession(plan, { tty: ctx.tty, log: (line) => io.err(`${line}\n`) });
+  } catch (error) {
+    io.err(`sandy: ${message(error)}\n`);
+    return 1;
+  }
 }
 
 async function build(args: readonly string[], io: Io, ctx: Context): Promise<number> {

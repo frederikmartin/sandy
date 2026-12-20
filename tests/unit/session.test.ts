@@ -1,0 +1,186 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ConfigError } from "../../src/config.ts";
+import { loadSession } from "../../src/load.ts";
+import { sandyPaths } from "../../src/paths.ts";
+import {
+  execArgs,
+  planSession,
+  renderCommands,
+  renderSandboxfile,
+  rootDiskArgs,
+  runIdFor,
+  type SessionPlan,
+} from "../../src/session.ts";
+
+let base: string;
+let home: string;
+let ws: string;
+
+beforeEach(async () => {
+  base = await realpath(await mkdtemp(join(tmpdir(), "sandy-session-")));
+  // Spaces in both paths, so that the quoting is tested.
+  home = join(base, "home dir");
+  ws = join(base, "my app");
+  await mkdir(home, { recursive: true });
+  await mkdir(join(ws, "src"), { recursive: true });
+});
+afterEach(async () => {
+  await rm(base, { recursive: true, force: true });
+});
+
+async function plan(flags = {}, cwd = ws, command?: string[]): Promise<SessionPlan> {
+  const paths = sandyPaths({}, home);
+  const loaded = await loadSession({ cwd, paths, home, flags });
+  return planSession(loaded, {
+    stateDir: paths.state,
+    cwd,
+    ...(command ? { command } : {}),
+    now: new Date(2026, 11, 20, 14, 30, 5),
+  });
+}
+
+describe("planSession", () => {
+  test("uses the run ID, the plan directory and the default command", async () => {
+    const p = await plan();
+    expect(p.runId).toBe(`${p.project.sandboxName}-20261220-143005`);
+    expect(p.runDir).toBe(join(home, ".local/state/sandy/runs", p.runId));
+    expect(p.planDir).toBe(join(home, ".opencode/plan", p.project.id));
+    expect(p.lockPath).toBe(join(home, ".local/state/sandy/locks", `${p.project.id}.lock`));
+    expect(p.command).toEqual(["opencode", "--standalone"]);
+    expect(p.snapshot.group).toMatch(/^sandy-base-oc/);
+    expect(p.snapshot.checkpoint).toBe("base");
+  });
+
+  test("ro mode mounts the workspace read-only at the same path", async () => {
+    const [workspace, planMount, managed] = (await plan()).mounts;
+    expect(workspace).toEqual({ type: "bind", source: ws, target: ws, readonly: true });
+    expect(planMount).toMatchObject({
+      target: "/home/node/.opencode/plan",
+      noexec: true,
+      nosuid: true,
+      nodev: true,
+    });
+    expect(planMount).not.toHaveProperty("readonly");
+    expect(managed).toMatchObject({ target: "/etc/opencode/opencode.jsonc", readonly: true });
+  });
+
+  test("rw mode mounts the workspace writable with mirrored permissions", async () => {
+    const [workspace] = (await plan({ mode: "rw" })).mounts;
+    expect(workspace).toEqual({ type: "bind", source: ws, target: ws, hostPermissions: "mirror" });
+  });
+
+  test("the workdir is the start directory", async () => {
+    expect((await plan({}, join(ws, "src"))).workdir).toBe(join(ws, "src"));
+  });
+
+  test("the create command has the snapshot, the file and a deny-by-default network", async () => {
+    const p = await plan({ allow: ["extra.example.com"] });
+    expect(p.createArgs).toEqual([
+      "create",
+      "--name",
+      p.project.sandboxName,
+      "--replace",
+      "--from-snapshot",
+      p.snapshot.group,
+      "--checkpoint",
+      "base",
+      "--file",
+      p.sandboxfilePath,
+      "--net-default",
+      "deny",
+      "--net-rule",
+      "allow@api.anthropic.com:tcp:443,allow@extra.example.com:tcp:443",
+      "--tls-intercept",
+    ]);
+    expect(p.netRules.some((r) => r.includes("dns"))).toBe(false);
+    expect(p.rmArgs).toEqual(["rm", "-f", p.project.sandboxName]);
+  });
+
+  test("takes the command after --", async () => {
+    expect((await plan({}, ws, ["zsh", "-l"])).command).toEqual(["zsh", "-l"]);
+  });
+});
+
+describe("renderSandboxfile", () => {
+  test("has the resources, the user, the profile, the env and the mounts", async () => {
+    const yaml = renderSandboxfile(await plan());
+    expect(yaml).toContain('memory: "8G"');
+    expect(yaml).toContain('max_duration: "12h"');
+    expect(yaml).toContain('user: "node"');
+    expect(yaml).toContain('security: "restricted"');
+    expect(yaml).toContain(`workdir: "${ws}"`);
+    expect(yaml).toContain('  NODE_EXTRA_CA_CERTS: "/.msb/tls/ca.pem"');
+    expect(yaml).toContain('  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"');
+    expect(yaml).toContain(`  - bind: "${ws}"\n    target: "${ws}"\n    readonly: true\n`);
+    expect(yaml).toContain(
+      '    target: "/etc/opencode/opencode.jsonc"\n    readonly: true\n    nodev: true\n',
+    );
+  });
+
+  test("quotes paths with special characters", async () => {
+    const p = await plan();
+    p.workdir = '/a "b"\\c';
+    expect(renderSandboxfile(p)).toContain('workdir: "/a \\"b\\"\\\\c"');
+  });
+
+  test("rw mode sets host_permissions", async () => {
+    expect(renderSandboxfile(await plan({ mode: "rw" }))).toContain('host_permissions: "mirror"');
+  });
+
+  test("the parsed YAML has the same values", async () => {
+    const p = await plan({ mode: "rw" });
+    const data = Bun.YAML.parse(renderSandboxfile(p)) as Record<string, unknown>;
+    expect(data.workdir).toBe(ws);
+    expect(data.cpus).toBe(4);
+    expect((data.mounts as unknown[])[0]).toEqual({
+      bind: ws,
+      target: ws,
+      host_permissions: "mirror",
+    });
+  });
+});
+
+describe("commands", () => {
+  test("exec uses -t only with a terminal", async () => {
+    const p = await plan();
+    expect(execArgs(p, true)).toEqual([
+      "exec",
+      "-t",
+      p.project.sandboxName,
+      "--",
+      "opencode",
+      "--standalone",
+    ]);
+    expect(execArgs(p, false)).toEqual([
+      "exec",
+      p.project.sandboxName,
+      "--",
+      "opencode",
+      "--standalone",
+    ]);
+  });
+
+  test("commands.sh has create, exec and rm, with quoted paths", async () => {
+    const p = await plan();
+    const script = renderCommands(p, true);
+    expect(script.split("\n").filter((l) => l.startsWith("msb "))).toHaveLength(3);
+    expect(script).toContain(` --file '${p.sandboxfilePath}' `);
+  });
+});
+
+describe("rootDiskArgs", () => {
+  test("no flag for the build size, the size for a larger disk, an error for a smaller one", () => {
+    expect(rootDiskArgs("16G")).toEqual([]);
+    expect(rootDiskArgs("32G")).toEqual(["--root-disk", "32G"]);
+    expect(() => rootDiskArgs("8G")).toThrow(ConfigError);
+  });
+});
+
+describe("runIdFor", () => {
+  test("uses local date and time", () => {
+    expect(runIdFor("sandy-x-1", new Date(2026, 0, 2, 3, 4, 5))).toBe("sandy-x-1-20260102-030405");
+  });
+});

@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pkg from "../../package.json" with { type: "json" };
 import { readApprovals } from "../../src/approvals.ts";
-import { type Context, type Io, main } from "../../src/cli.ts";
+import { type Context, type Io, main, parseSessionArgs } from "../../src/cli.ts";
 import { sandyPaths } from "../../src/paths.ts";
 
 function capture(answers: string[] = []): Io & { stdout: string; stderr: string; asked: string[] } {
@@ -33,16 +33,23 @@ describe("cli", () => {
     expect(io.stdout).toBe(`${pkg.version}\n`);
   });
 
-  test("no argument prints the usage", async () => {
+  test("--help prints the usage", async () => {
     const io = capture();
-    expect(await main([], io)).toBe(0);
+    expect(await main(["--help"], io)).toBe(0);
     expect(io.stdout).toContain("Usage:");
   });
 
-  test("an unknown argument fails with code 2", async () => {
+  test("an unknown option fails with code 2", async () => {
     const io = capture();
     expect(await main(["--nope"], io)).toBe(2);
-    expect(io.stderr).toContain("unknown argument: --nope");
+    expect(io.stderr).toContain("--nope");
+    expect(io.stderr).toContain("Usage:");
+  });
+
+  test("a command without -- fails with code 2", async () => {
+    const io = capture();
+    expect(await main(["zsh"], io)).toBe(2);
+    expect(io.stderr).toContain("sandy -- zsh");
   });
 
   test("build --dry-run prints the msb commands and runs nothing", async () => {
@@ -61,6 +68,84 @@ describe("cli", () => {
   });
 });
 
+describe("parseSessionArgs", () => {
+  test("has defaults", () => {
+    expect(parseSessionArgs([])).toEqual({ allow: [], dryRun: false, command: [] });
+  });
+
+  test("reads the mode, the hosts, --dry-run and the command after --", () => {
+    expect(
+      parseSessionArgs([
+        "--rw",
+        "--allow",
+        "a.com",
+        "--allow=b.com",
+        "--dry-run",
+        "--",
+        "zsh",
+        "-l",
+      ]),
+    ).toEqual({ mode: "rw", allow: ["a.com", "b.com"], dryRun: true, command: ["zsh", "-l"] });
+    expect(parseSessionArgs(["--ro"]).mode).toBe("ro");
+  });
+
+  test("options after -- belong to the command", () => {
+    expect(parseSessionArgs(["--", "ls", "--rw"]).command).toEqual(["ls", "--rw"]);
+  });
+
+  test("rejects --ro together with --rw", () => {
+    expect(() => parseSessionArgs(["--ro", "--rw"])).toThrow("either --ro or --rw");
+  });
+});
+
+describe("sandy --dry-run", () => {
+  let base: string;
+  let ctx: Context;
+
+  beforeEach(async () => {
+    base = await realpath(await mkdtemp(join(tmpdir(), "sandy-dry-")));
+    await mkdir(join(base, "home"));
+    await mkdir(join(base, "app", "src"), { recursive: true });
+    // In a Git repository, the root is the top level (app), and the workdir is the start directory.
+    expect(Bun.spawnSync(["git", "init", "-q", join(base, "app")]).exitCode).toBe(0);
+    ctx = { cwd: join(base, "app", "src"), env: {}, home: join(base, "home"), tty: true };
+  });
+  afterEach(async () => {
+    await rm(base, { recursive: true, force: true });
+  });
+
+  test("writes the run files and prints them", async () => {
+    const io = capture();
+    expect(await main(["--dry-run", "--", "zsh"], io, ctx)).toBe(0);
+    expect(io.stdout).toContain("# sandy dry run: nothing was started.");
+    expect(io.stdout).toContain(`workdir: "${join(base, "app", "src")}"`);
+    expect(io.stdout).toContain(
+      "--net-default deny --net-rule allow@api.anthropic.com:tcp:443 --tls-intercept",
+    );
+    expect(io.stdout).toMatch(/msb exec -t sandy-app-[a-f0-9]{8} -- zsh/);
+
+    const runs = join(base, "home", ".local", "state", "sandy", "runs");
+    const [run] = await readdir(runs);
+    expect(run).toMatch(/^sandy-app-[a-f0-9]{8}-\d{8}-\d{6}$/);
+    expect((await readdir(join(runs, run ?? ""))).sort()).toEqual([
+      "Sandboxfile.yaml",
+      "commands.sh",
+      "managed-config.jsonc",
+    ]);
+    // The plan directory of the project exists, readable only by the user.
+    const plans = join(base, "home", ".opencode", "plan");
+    const [planDir] = await readdir(plans);
+    expect((await stat(join(plans, planDir ?? ""))).mode & 0o777).toBe(0o700);
+  });
+
+  test("an unapproved project config stops the session", async () => {
+    await writeFile(join(base, "app", ".sandy.jsonc"), '{ "network": { "allow": ["x.com"] } }');
+    const io = capture();
+    expect(await main(["--dry-run"], io, ctx)).toBe(1);
+    expect(io.stderr).toContain("sandy approve");
+  });
+});
+
 describe("sandy approve", () => {
   let base: string;
   let ctx: Context;
@@ -69,7 +154,7 @@ describe("sandy approve", () => {
     base = await realpath(await mkdtemp(join(tmpdir(), "sandy-cli-")));
     await mkdir(join(base, "home"));
     await mkdir(join(base, "app"));
-    ctx = { cwd: join(base, "app"), env: {}, home: join(base, "home") };
+    ctx = { cwd: join(base, "app"), env: {}, home: join(base, "home"), tty: false };
   });
   afterEach(async () => {
     await rm(base, { recursive: true, force: true });
