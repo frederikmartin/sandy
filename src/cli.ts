@@ -132,7 +132,13 @@ function dryRunText(plan: SessionPlan, tty: boolean): string {
     `# Snapshot: ${plan.snapshot.group} (checkpoint ${plan.snapshot.checkpoint})`,
     `# Masks:    ${plan.masks.length === 0 ? "none" : plan.masks.length}`,
     ...plan.masks.map((m) => `#   ${m.kind === "dir" ? `${m.rel}/` : m.rel}  (${m.reason})`),
-    `# Network:  allow ${plan.config.network.allow.join(", ") || "nothing"}`,
+    `# Network:  allow ${plan.network.allowed.join(", ") || "nothing"}`,
+    ...(plan.network.denied.length > 0
+      ? [`#           deny ${plan.network.denied.join(", ")}`]
+      : []),
+    ...(plan.config.network.presets.length > 0
+      ? [`#           presets ${plan.config.network.presets.join(", ")}`]
+      : []),
     `# Run dir:  ${plan.runDir}`,
     "",
     `# ---- ${plan.sandboxfilePath}`,

@@ -98,7 +98,7 @@ describe("planSession", () => {
       "allow@api.anthropic.com:tcp:443,allow@extra.example.com:tcp:443",
       "--tls-intercept",
     ]);
-    expect(p.netRules.some((r) => r.includes("dns"))).toBe(false);
+    expect(p.network.rules.some((r) => r.includes("dns"))).toBe(false);
     expect(p.rmArgs).toEqual(["rm", "-f", p.project.sandboxName]);
   });
 

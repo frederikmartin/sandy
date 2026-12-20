@@ -1,0 +1,15 @@
+// Network presets of sandy: named sets of network patterns for package ecosystems.
+// sandy embeds this file. The global config can add presets or change them ("presets").
+// A project turns on a preset with network.presets in .sandy.jsonc. A preset makes the
+// rules less strict, so it needs an approval (sandy approve).
+// Some packages download more files from other hosts during the install. Find them with
+// --allow for one session, then add them to the project config.
+{
+  "npm": ["registry.npmjs.org", "registry.yarnpkg.com"],
+  "pypi": ["pypi.org", "files.pythonhosted.org"],
+  "crates": ["index.crates.io", "static.crates.io"],
+  "go": ["proxy.golang.org", "sum.golang.org"],
+  "rubygems": ["rubygems.org", "index.rubygems.org"],
+  "maven": ["repo.maven.apache.org", "plugins.gradle.org"],
+  "github": ["github.com", "codeload.github.com", "objects.githubusercontent.com"]
+}

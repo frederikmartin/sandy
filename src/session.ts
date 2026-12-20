@@ -7,7 +7,7 @@ import { ConfigError, type SessionConfig, sizeBytes } from "./config.ts";
 import type { LoadedSession } from "./load.ts";
 import { acquireLock } from "./lock.ts";
 import { formatMsb, msb, msbCommand, msbRun } from "./msb.ts";
-import { networkRules } from "./network.ts";
+import { type NetworkPolicy, networkArgs, networkPolicy } from "./network.ts";
 import type { Project } from "./project.ts";
 import type { Mask } from "./scan.ts";
 import { recordInodes, watchInodes, watchPaths } from "./watch.ts";
@@ -56,7 +56,7 @@ export interface SessionPlan {
   watchPaths: string[];
   mounts: Mount[];
   env: Record<string, string>;
-  netRules: string[];
+  network: NetworkPolicy;
   command: string[];
   createArgs: string[];
   rmArgs: string[];
@@ -184,7 +184,7 @@ export async function planSession(
   ];
 
   const sandboxfilePath = join(runDir, "Sandboxfile.yaml");
-  const netRules = networkRules(config.network);
+  const network = networkPolicy(config.network, config.presets);
   const createArgs = [
     "create",
     "--name",
@@ -197,10 +197,7 @@ export async function planSession(
     "--file",
     sandboxfilePath,
     ...rootDiskArgs(config.resources.rootDisk),
-    "--net-default",
-    "deny",
-    ...(netRules.length > 0 ? ["--net-rule", netRules.join(",")] : []),
-    "--tls-intercept",
+    ...networkArgs(network),
   ];
 
   return {
@@ -222,7 +219,7 @@ export async function planSession(
     ),
     mounts,
     env: { ...BASE_ENV, ...config.env },
-    netRules,
+    network,
     command: [
       ...(options.command && options.command.length > 0 ? options.command : DEFAULT_COMMAND),
     ],
@@ -300,7 +297,7 @@ export async function writeRunFiles(plan: SessionPlan, tty: boolean): Promise<vo
 }
 
 export function startLine(plan: SessionPlan): string {
-  const allow = plan.config.network.allow.join(", ") || "nothing";
+  const allow = plan.network.allowed.join(", ") || "nothing";
   return `sandy: ${plan.config.workspace.mode} session in ${plan.project.root} (${plan.project.sandboxName}), ${plan.masks.length} masks, network: ${allow}`;
 }
 

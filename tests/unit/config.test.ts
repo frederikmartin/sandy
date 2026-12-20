@@ -63,6 +63,24 @@ describe("global config", () => {
     expect(merged.env.DISABLE_AUTOUPDATER).toBe("1");
   });
 
+  test("presets add to the built-in presets and replace them by name", () => {
+    const g = parseGlobalConfig(
+      "g",
+      '{ "presets": { "corp": ["*.corp.example.com"], "npm": ["npm.corp.example.com"] } }',
+    );
+    const s = toSessionConfig(mergeGlobal(defaults, g), {}, {}, "/h");
+    expect(s.presets.corp).toEqual(["*.corp.example.com"]);
+    expect(s.presets.npm).toEqual(["npm.corp.example.com"]);
+    expect(s.presets.pypi).toEqual(["pypi.org", "files.pythonhosted.org"]);
+  });
+
+  test("rejects an invalid preset name or an empty preset", () => {
+    expect(() => parseGlobalConfig("g", '{ "presets": { "Bad Name": ["a.com"] } }')).toThrow(
+      "presets",
+    );
+    expect(() => parseGlobalConfig("g", '{ "presets": { "empty": [] } }')).toThrow("presets.empty");
+  });
+
   test("rejects an unknown key with its path", () => {
     expect(() => parseGlobalConfig("g", '{ "network": { "alow": [] } }')).toThrow("network");
     expect(() => parseGlobalConfig("g", '{ "nework": {} }')).toThrow(ConfigError);

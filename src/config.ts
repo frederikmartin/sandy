@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { z } from "zod";
 import defaultsText from "../defaults/config.jsonc" with { type: "text" };
+import presetsText from "../defaults/presets.jsonc" with { type: "text" };
 
 export const GLOBAL_CONFIG_FILE = "config.jsonc";
 export const PROJECT_CONFIG_FILE = ".sandy.jsonc";
@@ -69,6 +70,13 @@ const Network = z.strictObject({
   deny: z.array(text),
   presets: z.array(text),
 });
+/** Named sets of network patterns. */
+const PresetsSchema = z.record(
+  z.string().regex(/^[a-z][a-z0-9-]*$/, "expected a preset name such as npm"),
+  z.array(text).min(1),
+);
+export type Presets = z.infer<typeof PresetsSchema>;
+
 const Base = z.strictObject({ snapshot: text.optional(), checkpoint: text.optional() });
 const Plans = z.strictObject({ hostDir: text });
 
@@ -78,6 +86,8 @@ const FullConfig = z.strictObject({
   resources: Resources,
   workspace: Workspace,
   network: Network,
+  /** Presets from the global config. They add to the built-in presets or replace them by name. */
+  presets: PresetsSchema.optional(),
   secrets: z.record(secretName, GlobalSecret),
   env: z.record(envName, z.string()),
   plans: Plans,
@@ -89,10 +99,20 @@ const GlobalConfig = z.strictObject({
   resources: Resources.partial().optional(),
   workspace: Workspace.partial().optional(),
   network: Network.partial().optional(),
+  presets: PresetsSchema.optional(),
   secrets: z.record(secretName, GlobalSecret).optional(),
   env: z.record(envName, z.string()).optional(),
   plans: Plans.partial().optional(),
 });
+
+/** The built-in presets (defaults/presets.jsonc). */
+export function builtinPresets(content: string = presetsText): Presets {
+  return validate(
+    PresetsSchema,
+    "defaults/presets.jsonc",
+    parseJsonc("defaults/presets.jsonc", content),
+  );
+}
 
 /** The project config: only the keys that a project may set. */
 const ProjectConfig = z.strictObject({
@@ -132,6 +152,8 @@ export interface SessionConfig {
     extraProtectedPaths: string[];
   };
   network: { allow: string[]; deny: string[]; presets: string[] };
+  /** All preset definitions: built-in, then the global config */
+  presets: Presets;
   secrets: Record<string, SecretSpec>;
   env: Record<string, string>;
   plans: { hostDir: string };
@@ -216,6 +238,7 @@ export function mergeGlobal(defaults: FullConfigData, global: GlobalConfigData):
     resources: { ...defaults.resources, ...stripUndefined(global.resources) },
     workspace: { ...defaults.workspace, ...stripUndefined(global.workspace) },
     network: { ...defaults.network, ...stripUndefined(global.network) },
+    presets: { ...defaults.presets, ...global.presets },
     secrets: { ...defaults.secrets, ...global.secrets },
     env: { ...defaults.env, ...global.env },
     plans: { ...defaults.plans, ...stripUndefined(global.plans) },
@@ -293,6 +316,7 @@ export function toSessionConfig(
       deny: [...config.network.deny],
       presets: [...config.network.presets],
     },
+    presets: { ...builtinPresets(), ...config.presets },
     secrets: structuredClone(config.secrets),
     env: { ...config.env },
     plans: { hostDir: expandHome(config.plans.hostDir, home) },
