@@ -157,6 +157,37 @@ export async function changesBetween(
   return changes;
 }
 
+/** The `git diff --stat` summary between two commits of the backup. */
+export async function diffStat(record: BackupRecord, from: string, to: string): Promise<string> {
+  return (
+    await git(record.gitDir, record.workspace, ["diff", "--stat=100", "--no-renames", from, to])
+  ).trimEnd();
+}
+
+/** Files that are executable after the session and were not before (new or changed mode). */
+export async function newExecutables(
+  record: BackupRecord,
+  from: string,
+  to: string,
+): Promise<string[]> {
+  const out = await git(record.gitDir, record.workspace, [
+    "diff",
+    "--raw",
+    "--no-renames",
+    "-z",
+    from,
+    to,
+  ]);
+  const parts = out.split("\0").filter(Boolean);
+  const result: string[] = [];
+  // Each entry: ":<old mode> <new mode> <old sha> <new sha> <status>" then the path.
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const [oldMode, newMode] = (parts[i] ?? "").slice(1).split(" ");
+    if (newMode === "100755" && oldMode !== "100755") result.push(parts[i + 1] ?? "");
+  }
+  return result;
+}
+
 export interface RestorePlan {
   record: BackupRecord;
   /** The commit with the current state, made before the restore (so the restore can be undone) */

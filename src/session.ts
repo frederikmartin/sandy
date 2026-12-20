@@ -2,7 +2,7 @@
 import { chmod, lstat, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import managedConfig from "../base/managed-config.jsonc" with { type: "text" };
-import { backupWorkspace } from "./backup.ts";
+import { type BackupRecord, backupWorkspace } from "./backup.ts";
 import { BUILD_ROOT_DISK, EMBEDDED_BASE, type SnapshotRef, snapshotRef } from "./base.ts";
 import { ConfigError, type SessionConfig, sizeBytes } from "./config.ts";
 import type { LoadedSession } from "./load.ts";
@@ -10,7 +10,8 @@ import { acquireLock } from "./lock.ts";
 import { formatMsb, msb, msbCommand, msbRun } from "./msb.ts";
 import { type NetworkPolicy, networkArgs, networkPolicy } from "./network.ts";
 import type { Project } from "./project.ts";
-import type { DependencyDir, Mask, ProtectedPath } from "./scan.ts";
+import { buildReport, hashDir, type PreState, recordFiles } from "./report.ts";
+import type { DependencyDir, Mask, ProtectedPath, ScanResult } from "./scan.ts";
 import { exportLine, msbEnvironment, type ResolvedSecrets, secretFlag } from "./secrets.ts";
 import { recordInodes, watchInodes, watchPaths } from "./watch.ts";
 
@@ -380,6 +381,10 @@ export interface RunOptions {
   log: (line: string) => void;
   /** The secret values and flags. Without it, the session starts without secrets. */
   secrets?: ResolvedSecrets;
+  /** The workspace scan before the session, for the report */
+  scanBefore?: ScanResult;
+  /** Scan the workspace again after the session (rw mode), for the report */
+  rescan?: () => Promise<ScanResult>;
 }
 
 /**
@@ -487,6 +492,10 @@ export async function runSession(plan: SessionPlan, options: RunOptions): Promis
   let changed: string[] | undefined;
   let stopWatch = () => {};
   let volumesStarted = false;
+  let backup: BackupRecord | undefined;
+  let pre: PreState | undefined;
+  const rw = plan.config.workspace.mode === "rw";
+  const reportSkip = [...plan.config.workspace.skipScan, ...plan.config.workspace.vmOnlyDirs];
 
   try {
     await writeRunFiles(plan, options.tty);
@@ -497,7 +506,7 @@ export async function runSession(plan: SessionPlan, options: RunOptions): Promis
       const stale = await removeStaleVolumes(plan.project.id);
       if (stale.length > 0) options.log(`sandy: removed old volumes: ${stale.join(", ")}`);
       // The backup comes first: an rw session without a backup does not start.
-      const backup = await backupWorkspace({
+      backup = await backupWorkspace({
         stateDir: plan.stateDir,
         projectId: plan.project.id,
         workspace: plan.project.root,
@@ -511,6 +520,11 @@ export async function runSession(plan: SessionPlan, options: RunOptions): Promis
       volumesStarted = true;
       await createVolumes(plan);
     }
+    // The state for the report: code and dependency files (rw mode) and the plan files.
+    pre = {
+      files: rw ? await recordFiles(plan.project.root, reportSkip) : new Map(),
+      plans: await hashDir(plan.planDir),
+    };
     if (signal) return 128 + SIGNALS[signal];
 
     // Record the inodes before the start, and stop the sandbox at once at the first change.
@@ -567,6 +581,29 @@ export async function runSession(plan: SessionPlan, options: RunOptions): Promis
       for (const v of plan.volumes) {
         const r = await msbRun(["volume", "rm", v.name], { capture: true });
         if (r.code !== 0) options.log(`sandy: check \`msb volume ls\`: removing ${v.name} failed`);
+      }
+    }
+    if (createStarted && pre) {
+      try {
+        const text = await buildReport({
+          runId: plan.runId,
+          mode: plan.config.workspace.mode,
+          root: plan.project.root,
+          planDir: plan.planDir,
+          skip: reportSkip,
+          pre,
+          ...(backup ? { backup } : {}),
+          ...(options.scanBefore ? { scanBefore: options.scanBefore } : {}),
+          ...(rw && options.rescan ? { scanAfter: await options.rescan() } : {}),
+        });
+        if (text) {
+          await writeFile(join(plan.runDir, "report.txt"), text, { mode: 0o600 });
+          options.log(`\n${text.trimEnd()}`);
+        }
+      } catch (error) {
+        options.log(
+          `sandy: the session report failed: ${error instanceof Error ? error.message : error}`,
+        );
       }
     }
     await lock.release();

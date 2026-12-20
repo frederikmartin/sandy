@@ -113,13 +113,13 @@ export function createMatcher(patterns: string): Matcher {
   };
 }
 
-type Visit = (rel: string, kind: "file" | "dir" | "symlink") => "skip" | undefined;
+export type Visit = (rel: string, kind: "file" | "dir" | "symlink") => "skip" | undefined;
 
 /**
  * Walk the workspace without following symbolic links. `visit` returns "skip" for a directory
  * that the walk must not enter.
  */
-async function walk(
+export async function walk(
   root: string,
   skip: ReadonlySet<string>,
   visit: Visit,

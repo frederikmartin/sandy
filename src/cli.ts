@@ -265,6 +265,8 @@ async function session(args: readonly string[], io: Io, ctx: Context): Promise<n
       tty: ctx.tty,
       log: (line) => io.err(`${line}\n`),
       secrets,
+      scanBefore: scan,
+      rescan: () => scanSecrets(loaded.project.root, loaded.config),
     });
   } catch (error) {
     io.err(`sandy: ${message(error)}\n`);
