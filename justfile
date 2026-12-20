@@ -35,7 +35,8 @@ shellcheck:
 test *args:
     bun test tests/unit {{ args }}
 
-# Run the integration tests with a real microsandbox (needs the base snapshot: sandy build)
+# Run the integration tests with a real microsandbox (needs the base snapshot: sandy build).
+# SANDY_IT_CLAUDE=1 also runs one prompt with the real Claude token (uses your quota).
 test-integration *args: build
     SANDY_MSB="$(mise which msb)" bun test tests/integration --timeout 300000 {{ args }}
 

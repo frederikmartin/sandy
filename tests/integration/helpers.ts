@@ -27,12 +27,15 @@ export interface TestHome {
   cleanup(): Promise<void>;
 }
 
-export async function testHome(prefix: string): Promise<TestHome> {
+export async function testHome(
+  prefix: string,
+  config: Record<string, unknown> = {},
+): Promise<TestHome> {
   const base = await realpath(await mkdtemp(join(tmpdir(), prefix)));
   await mkdir(join(base, "config", "sandy"), { recursive: true });
   await writeFile(
     join(base, "config", "sandy", "config.jsonc"),
-    JSON.stringify({ plans: { hostDir: join(base, "plans") } }),
+    JSON.stringify({ plans: { hostDir: join(base, "plans") }, ...config }),
   );
   return {
     base,

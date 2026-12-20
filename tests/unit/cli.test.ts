@@ -6,12 +6,19 @@ import pkg from "../../package.json" with { type: "json" };
 import { readApprovals } from "../../src/approvals.ts";
 import { type Context, type Io, main, parseSessionArgs } from "../../src/cli.ts";
 import { sandyPaths } from "../../src/paths.ts";
+import { fakeKeychain } from "./fake-keychain.ts";
 
-function capture(answers: string[] = []): Io & { stdout: string; stderr: string; asked: string[] } {
+function capture(
+  answers: string[] = [],
+  secretInput: string | null = null,
+): Io & { stdout: string; stderr: string; asked: string[] } {
   const io = {
     stdout: "",
     stderr: "",
     asked: [] as string[],
+    async readSecret() {
+      return secretInput;
+    },
     out(text: string) {
       io.stdout += text;
     },
@@ -123,6 +130,17 @@ describe("sandy --dry-run", () => {
       "--net-default deny --net-rule allow@api.anthropic.com:tcp:443 --tls-intercept",
     );
     expect(io.stdout).toMatch(/msb exec -t sandy-app-[a-f0-9]{8} -- zsh/);
+    // The secrets: flags and an export line that reads the value, but no value.
+    expect(io.stdout).toContain(
+      "#   CLAUDE_CODE_OAUTH_TOKEN from keychain:sandy/CLAUDE_CODE_OAUTH_TOKEN",
+    );
+    expect(io.stdout).toContain(
+      "--secret CLAUDE_CODE_OAUTH_TOKEN:headers=authorization@api.anthropic.com",
+    );
+    expect(io.stdout).toContain("--secret-violation-action block-and-log");
+    expect(io.stdout).toContain(
+      'CLAUDE_CODE_OAUTH_TOKEN="$(security find-generic-password -s sandy -a CLAUDE_CODE_OAUTH_TOKEN -w)"',
+    );
 
     const runs = join(base, "home", ".local", "state", "sandy", "runs");
     const [run] = await readdir(runs);
@@ -143,6 +161,60 @@ describe("sandy --dry-run", () => {
     const io = capture();
     expect(await main(["--dry-run"], io, ctx)).toBe(1);
     expect(io.stderr).toContain("sandy approve");
+  });
+});
+
+describe("sandy token set", () => {
+  const TOKEN = `sk-ant-oat01-${"x7_Y-".repeat(20)}AA`;
+  let base: string;
+  let ctx: Context;
+  let keychain: ReturnType<typeof fakeKeychain>;
+
+  beforeEach(async () => {
+    base = await realpath(await mkdtemp(join(tmpdir(), "sandy-token-")));
+    keychain = fakeKeychain("darwin");
+    ctx = { cwd: base, env: {}, home: base, tty: false, secrets: keychain };
+  });
+  afterEach(async () => {
+    await rm(base, { recursive: true, force: true });
+  });
+
+  test("stores the Claude token from the input, without whitespace", async () => {
+    const io = capture([], `${TOKEN.slice(0, 40)}\n${TOKEN.slice(40)}\n`);
+    expect(await main(["token", "set", "claude"], io, ctx)).toBe(0);
+    expect(keychain.items.get("sandy/CLAUDE_CODE_OAUTH_TOKEN")).toBe(TOKEN);
+    expect(io.stdout).toContain(`Stored CLAUDE_CODE_OAUTH_TOKEN (${TOKEN.length} characters)`);
+    expect(io.stdout + io.stderr).not.toContain(TOKEN);
+  });
+
+  test("rejects a cut-off token and stores nothing", async () => {
+    const io = capture([], TOKEN.slice(0, 91));
+    expect(await main(["token", "set", "claude"], io, ctx)).toBe(1);
+    expect(io.stderr).toContain("91 characters");
+    expect(keychain.items.size).toBe(0);
+  });
+
+  test("a stopped input stores nothing", async () => {
+    const io = capture([], null);
+    expect(await main(["token", "set", "claude"], io, ctx)).toBe(1);
+    expect(keychain.items.size).toBe(0);
+  });
+
+  test("an unknown secret or a source that is not keychain: is an error", async () => {
+    expect(await main(["token", "set", "NOPE"], capture([], "x"), ctx)).toBe(1);
+    await mkdir(join(base, ".config", "sandy"), { recursive: true });
+    await writeFile(
+      join(base, ".config", "sandy", "config.jsonc"),
+      '{ "secrets": { "GH": { "source": "env:GH", "hosts": ["api.github.com"], "headers": ["authorization"] } } }',
+    );
+    const io = capture([], "value");
+    expect(await main(["token", "set", "GH"], io, ctx)).toBe(1);
+    expect(io.stderr).toContain("only keychain: sources");
+  });
+
+  test("wrong arguments fail with code 2", async () => {
+    expect(await main(["token"], capture(), ctx)).toBe(2);
+    expect(await main(["token", "get", "claude"], capture(), ctx)).toBe(2);
   });
 });
 

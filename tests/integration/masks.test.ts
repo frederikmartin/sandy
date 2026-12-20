@@ -34,10 +34,11 @@ describe("masks in a real sandbox", () => {
 
       const dry = await runSandy(home, ws, ["--rw", "--dry-run"]);
       expect(dry.code).toBe(0);
-      const masks = dry.stdout
-        .split("\n")
-        .filter((l) => l.startsWith("#   "))
-        .map((l) => l.slice(4).split("  ")[0]);
+      // The mask lines follow "# Masks:" and start with "#   ".
+      const lines = dry.stdout.split("\n");
+      const start = lines.findIndex((l) => l.startsWith("# Masks:")) + 1;
+      const end = lines.findIndex((l, i) => i >= start && !l.startsWith("#   "));
+      const masks = lines.slice(start, end).map((l) => l.slice(4).split("  ")[0]);
       expect(masks).toEqual([
         ".env",
         ".ssh/",

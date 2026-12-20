@@ -10,6 +10,7 @@ import { formatMsb, msb, msbCommand, msbRun } from "./msb.ts";
 import { type NetworkPolicy, networkArgs, networkPolicy } from "./network.ts";
 import type { Project } from "./project.ts";
 import type { Mask } from "./scan.ts";
+import { exportLine, msbEnvironment, type ResolvedSecrets, secretFlag } from "./secrets.ts";
 import { recordInodes, watchInodes, watchPaths } from "./watch.ts";
 
 export const GUEST_PLAN_DIR = "/home/node/.opencode/plan";
@@ -58,7 +59,12 @@ export interface SessionPlan {
   env: Record<string, string>;
   network: NetworkPolicy;
   command: string[];
+  /** msb create without the secret flags */
   createArgs: string[];
+  /** Names of all configured secrets */
+  secretNames: string[];
+  /** --secret flags of all configured secrets, and the violation action */
+  secretArgs: string[];
   rmArgs: string[];
 }
 
@@ -199,6 +205,13 @@ export async function planSession(
     ...rootDiskArgs(config.resources.rootDisk),
     ...networkArgs(network),
   ];
+  // The flags of all configured secrets. A real session leaves out a secret without a value.
+  const secretNames = Object.keys(config.secrets).sort();
+  const secretArgs = secretNames.flatMap((name) => {
+    const spec = config.secrets[name];
+    return spec ? ["--secret", secretFlag(name, spec)] : [];
+  });
+  if (secretArgs.length > 0) secretArgs.push("--secret-violation-action", "block-and-log");
 
   return {
     project,
@@ -224,6 +237,8 @@ export async function planSession(
       ...(options.command && options.command.length > 0 ? options.command : DEFAULT_COMMAND),
     ],
     createArgs,
+    secretNames,
+    secretArgs,
     rmArgs: ["rm", "-f", project.sandboxName],
   };
 }
@@ -280,7 +295,12 @@ export function renderCommands(plan: SessionPlan, tty: boolean): string {
     "#!/bin/sh",
     `# sandy run ${plan.runId}. Run these commands by hand to repeat the session.`,
     "set -e",
-    formatMsb(plan.createArgs),
+    "# The secret values come from their sources. This file holds no value.",
+    ...plan.secretNames.flatMap((name) => {
+      const spec = plan.config.secrets[name];
+      return spec ? [exportLine(name, spec.source, process.platform)] : [];
+    }),
+    formatMsb([...plan.createArgs, ...plan.secretArgs]),
     formatMsb(execArgs(plan, tty)),
     formatMsb(plan.rmArgs),
     "",
@@ -312,6 +332,20 @@ type SignalName = keyof typeof SIGNALS;
 export interface RunOptions {
   tty: boolean;
   log: (line: string) => void;
+  /** The secret values and flags. Without it, the session starts without secrets. */
+  secrets?: ResolvedSecrets;
+}
+
+/**
+ * Save the system log of the sandbox to the run directory before msb rm deletes it.
+ * It contains the secret violations (block-and-log), but no secret values.
+ */
+async function saveSandboxLog(plan: SessionPlan): Promise<void> {
+  const logs = await msbRun(["logs", plan.project.sandboxName, "--source", "system"], {
+    capture: true,
+  });
+  if (logs.code === 0)
+    await writeFile(join(plan.runDir, "sandbox.log"), logs.stdout, { mode: 0o600 });
 }
 
 /** Check that the snapshot exists and that its integrity is correct. */
@@ -377,7 +411,12 @@ export async function runSession(plan: SessionPlan, options: RunOptions): Promis
     options.log(startLine(plan));
     createStarted = true;
     try {
-      await msb(plan.createArgs, { capture: true });
+      // The secret values go only into the environment of msb create.
+      const secrets = options.secrets ?? { values: {}, args: [], warnings: [] };
+      await msb([...plan.createArgs, ...secrets.args], {
+        capture: true,
+        env: msbEnvironment(process.env, plan.secretNames, secrets.values),
+      });
     } catch (error) {
       if (changed) return EXIT_HOST_CHANGE;
       throw error;
@@ -398,6 +437,7 @@ export async function runSession(plan: SessionPlan, options: RunOptions): Promis
     if (killTimer) clearTimeout(killTimer);
     // Remove the sandbox after every start, also after an error or a signal.
     if (createStarted) {
+      await saveSandboxLog(plan).catch(() => {});
       const removed = await msbRun(plan.rmArgs, { capture: true });
       options.log(
         removed.code === 0

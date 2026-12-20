@@ -6,6 +6,9 @@
 //   tcp    { host, port }   -> { connected: true } or { error }
 //   tls    { ip, sni }      -> { status } or { error }   (ip "@name" means: resolve name first)
 //   udpdns { server, name } -> { rcode, answers } or { error }
+//   secret { url, env }     -> like fetch, with "Authorization: Bearer <value of the variable env>"
+//                              (in a session, the value is the placeholder of a secret)
+//   env    { name }         -> { value } (the value of an environment variable in the guest)
 // Output: one JSON object { <id>: <result> } on stdout.
 import dgram from "node:dgram";
 import dns from "node:dns";
@@ -14,9 +17,13 @@ import tls from "node:tls";
 
 const TIMEOUT = 10_000;
 
-async function probeFetch({ url }) {
+async function probeFetch({ url, headers = {} }) {
   try {
-    const r = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT), redirect: "manual" });
+    const r = await fetch(url, {
+      signal: AbortSignal.timeout(TIMEOUT),
+      redirect: "manual",
+      headers,
+    });
     const body = await r.text();
     let code;
     try {
@@ -128,12 +135,18 @@ function probeUdpDns({ server, name }) {
   });
 }
 
+const probeSecret = ({ url, env }) =>
+  probeFetch({ url, headers: { authorization: `Bearer ${process.env[env] ?? ""}` } });
+const probeEnv = ({ name }) => ({ value: process.env[name] ?? null });
+
 const kinds = {
   fetch: probeFetch,
   dns: probeDns,
   tcp: probeTcp,
   tls: probeTls,
   udpdns: probeUdpDns,
+  secret: probeSecret,
+  env: probeEnv,
 };
 const probes = JSON.parse(process.env.PROBES ?? "[]");
 const results = {};

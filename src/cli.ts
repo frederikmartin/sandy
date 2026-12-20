@@ -12,6 +12,14 @@ import { sandyPaths } from "./paths.ts";
 import { resolveProject } from "./project.ts";
 import { scanSecrets } from "./scan.ts";
 import {
+  normalizeToken,
+  processSecretContext,
+  readSource,
+  resolveSecrets,
+  type SecretContext,
+  storeKeychain,
+} from "./secrets.ts";
+import {
   ensureEmptyFile,
   planSession,
   renderCommands,
@@ -31,6 +39,9 @@ Usage:
                                       and prints them, but starts nothing.
   sandy build [--force] [--dry-run]   Build the base snapshot
   sandy approve                       Review and approve .sandy.jsonc of this project
+  sandy token set claude              Store the token of \`claude setup-token\` in the Keychain.
+                                      Paste it, or pipe it: pbpaste | sandy token set claude
+  sandy token set NAME                Store the value of another keychain: secret
   sandy --version                     Print the version
   sandy --help                        Print this help
 `;
@@ -40,6 +51,8 @@ export interface Io {
   err(text: string): void;
   /** Ask a question and return the answer, or null at the end of the input. */
   ask(question: string): Promise<string | null>;
+  /** Read a secret without an echo. Returns null if the user stops the input. */
+  readSecret(instruction: string): Promise<string | null>;
 }
 
 export interface Context {
@@ -48,12 +61,53 @@ export interface Context {
   home: string;
   /** True if stdin and stdout are a terminal */
   tty: boolean;
+  /** Access to the Keychain, the environment and commands for the secrets */
+  secrets?: SecretContext;
+}
+
+/**
+ * Read a secret. From a pipe: all of the input. From a terminal: without an echo, until an empty
+ * line, so that a pasted token with a line break stays complete.
+ */
+async function readSecretInput(instruction: string): Promise<string | null> {
+  const stdin = process.stdin;
+  if (!stdin.isTTY) return await Bun.stdin.text();
+  process.stderr.write(`${instruction}\n> `);
+  stdin.setRawMode(true);
+  stdin.setEncoding("utf8");
+  stdin.resume();
+  return new Promise((resolve) => {
+    let value = "";
+    let line = "";
+    const done = (result: string | null) => {
+      stdin.off("data", onData);
+      stdin.setRawMode(false);
+      stdin.pause();
+      process.stderr.write("\n");
+      resolve(result);
+    };
+    const onData = (chunk: string) => {
+      for (const ch of chunk) {
+        if (ch === "\u0003") return done(null); // Ctrl+C
+        if (ch === "\u0004") return done(value + line || null); // Ctrl+D
+        if (ch === "\r" || ch === "\n") {
+          if (line === "" && value !== "") return done(value);
+          value += line;
+          line = "";
+          process.stderr.write("\n> ");
+        } else if (ch === "\u007f" || ch === "\b") line = line.slice(0, -1);
+        else line += ch;
+      }
+    };
+    stdin.on("data", onData);
+  });
 }
 
 const processIo: Io = {
   out: (text) => process.stdout.write(text),
   err: (text) => process.stderr.write(text),
   ask: async (question) => prompt(question),
+  readSecret: readSecretInput,
 };
 
 const processContext = (): Context => ({
@@ -82,6 +136,7 @@ export async function main(
   }
   if (first === "build") return build(rest, io, ctx);
   if (first === "approve") return approveCommand(rest, io, ctx);
+  if (first === "token") return tokenCommand(rest, io, ctx);
   return session(argv, io, ctx);
 }
 
@@ -139,6 +194,11 @@ function dryRunText(plan: SessionPlan, tty: boolean): string {
     ...(plan.config.network.presets.length > 0
       ? [`#           presets ${plan.config.network.presets.join(", ")}`]
       : []),
+    `# Secrets:  ${plan.secretNames.length === 0 ? "none" : ""}`,
+    ...plan.secretNames.map((name) => {
+      const s = plan.config.secrets[name];
+      return `#   ${name} from ${s?.source}, to ${s?.hosts.join(", ")} (${s?.headers.join(", ")})`;
+    }),
     `# Run dir:  ${plan.runDir}`,
     "",
     `# ---- ${plan.sandboxfilePath}`,
@@ -178,9 +238,63 @@ async function session(args: readonly string[], io: Io, ctx: Context): Promise<n
       io.out(dryRunText(plan, ctx.tty));
       return 0;
     }
-    return await runSession(plan, { tty: ctx.tty, log: (line) => io.err(`${line}\n`) });
+    const secrets = await resolveSecrets(
+      loaded.config.secrets,
+      plan.network.allowed,
+      ctx.secrets ?? processSecretContext(),
+    );
+    for (const warning of secrets.warnings) io.err(`sandy: warning: ${warning}\n`);
+    return await runSession(plan, {
+      tty: ctx.tty,
+      log: (line) => io.err(`${line}\n`),
+      secrets,
+    });
   } catch (error) {
     io.err(`sandy: ${message(error)}\n`);
+    return 1;
+  }
+}
+
+/** sandy token set <claude|NAME>: store a secret value in the Keychain. */
+async function tokenCommand(args: readonly string[], io: Io, ctx: Context): Promise<number> {
+  const [action, target, ...extra] = args;
+  if (action !== "set" || !target || extra.length > 0) {
+    io.err(`sandy token: use \`sandy token set claude\` or \`sandy token set NAME\`\n`);
+    return 2;
+  }
+  const name = target === "claude" ? "CLAUDE_CODE_OAUTH_TOKEN" : target;
+  try {
+    const config = await loadGlobal(sandyPaths(ctx.env, ctx.home));
+    const spec = config.secrets[name];
+    if (!spec) {
+      const known = Object.keys(config.secrets).sort().join(", ");
+      throw new Error(`no secret ${name} in the config. Known secrets: ${known}`);
+    }
+    if (!spec.source.startsWith("keychain:")) {
+      throw new Error(
+        `the source of ${name} is ${spec.source}. sandy token set stores only keychain: sources.`,
+      );
+    }
+    const instruction =
+      name === "CLAUDE_CODE_OAUTH_TOKEN"
+        ? "Paste the token from `claude setup-token`. Then press Enter on an empty line."
+        : `Paste the value of ${name}. Then press Enter on an empty line.`;
+    const input = await io.readSecret(instruction);
+    if (input === null) {
+      io.err("sandy token: stopped. Nothing was stored.\n");
+      return 1;
+    }
+    const value = normalizeToken(name, input);
+    const secretCtx = ctx.secrets ?? processSecretContext();
+    await storeKeychain(spec.source, value, secretCtx);
+    // Read it back: security -i can return 0 also when a command in it failed.
+    if ((await readSource(spec.source, secretCtx)) !== value) {
+      throw new Error("the stored value is not the same when sandy reads it back");
+    }
+    io.out(`Stored ${name} (${value.length} characters) in ${spec.source}.\n`);
+    return 0;
+  } catch (error) {
+    io.err(`sandy token: ${message(error)}\n`);
     return 1;
   }
 }
