@@ -35,14 +35,36 @@ shellcheck:
 test *args:
     bun test tests/unit {{ args }}
 
-# Run the integration tests with a real microsandbox (needs the base snapshot: sandy build).
-# SANDY_IT_CLAUDE=1 also runs one prompt with the real Claude token (uses your quota).
+# Needs the base snapshot (sandy build). SANDY_IT_CLAUDE=1 also runs one prompt with the real
+# Claude token, which uses your quota.
+# Run the integration tests with a real microsandbox
 test-integration *args: build
     SANDY_MSB="$(mise which msb)" bun test tests/integration --timeout 300000 {{ args }}
 
 # Build one binary at dist/sandy
 build:
     bun build --compile --minify --sourcemap src/cli.ts --outfile dist/sandy
+
+# A copy goes to ~/.local/share/sandy/versions/<commit>, and ~/.local/bin/sandy links to it.
+# SANDY_ALLOW_DIRTY=1 also installs uncommitted changes. See scripts/install.sh.
+# Install the committed state of sandy for your user
+install:
+    sh scripts/install.sh check
+    bun install --frozen-lockfile
+    {{ just_executable() }} build
+    sh scripts/install.sh install dist/sandy
+
+# List the installed versions (* marks the active version)
+versions:
+    sh scripts/install.sh list
+
+# Switch to another installed version, for example after a problem with a new version
+use version:
+    sh scripts/install.sh use "{{ version }}"
+
+# Remove the link and all installed versions. Config, state and snapshots stay.
+uninstall:
+    sh scripts/install.sh uninstall
 
 # Check the microsandbox host setup
 doctor:

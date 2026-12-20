@@ -10,6 +10,8 @@ The microVM limits what the agent can see and do:
 - The VM never gets your Claude token. It gets a placeholder. On the host, microsandbox puts the real token into the requests to `api.anthropic.com`.
 - Each session starts empty: no OpenCode sessions, no Claude Code state and no caches from earlier sessions.
 
+> **Early stage:** sandy is new, and it depends on beta software. microsandbox is beta software, and OpenCode V2 with the `claude-agent` provider is new. The commands, the config and the file layout of sandy can change without a migration path. sandy is tested only on macOS on Apple silicon. Run `sandy test` after each update, and do not trust sandy more than the checks of `sandy test` show.
+
 > **Important:** sandy limits the damage that an agent can do. It does not make the agent safe. In read-write mode, the agent can change or delete every file in the project that is not protected. Read the session report and the diff before you build, test or commit on the host. See [What sandy does not protect](#what-sandy-does-not-protect) and [Known limits](#known-limits).
 
 ## Contents
@@ -68,39 +70,59 @@ The base snapshot contains Debian 13, Node.js 26, OpenCode V2, Claude Code, Bun 
 | Item | Note |
 |---|---|
 | Host | macOS on Apple silicon. sandy is tested only on this host. The design also supports Linux with KVM, but nobody tested it. |
-| microsandbox | Version 0.8.5. sandy runs the `msb` command. |
+| microsandbox | Version 0.8.5 (beta). sandy runs the `msb` command, so `msb` must work in every directory. |
 | Claude | A Claude subscription. Claude Code on the host, only for `claude setup-token`. |
 | Git | On the host. sandy uses it for the project root, the backup in rw mode and `sandy test`. |
 | Build tools | [mise](https://mise.jdx.dev), which installs the pinned Bun and just. |
 
 ## Install
 
-1. In the sandy repository, install the pinned tools and build the binary:
+1. Install microsandbox for your user with mise, then check the host:
 
    ```sh
-   mise install    # Bun, just, microsandbox (msb) and shellcheck in the pinned versions
+   mise use -g microsandbox@0.8.5
+   msb doctor
+   ```
+
+   The global entry makes `msb` work in every directory. The mise config of the sandy repository also pins microsandbox, but only for that directory.
+
+2. In the sandy repository, install the pinned tools and the locked packages:
+
+   ```sh
+   mise install    # Bun, just, microsandbox and shellcheck in the pinned versions
    just setup      # the locked npm packages
-   just build      # dist/sandy
    ```
 
-   If mise asks you to trust the config of the repository, run `mise trust` first. `dist/sandy` is one binary. It contains the files of `base/` and `defaults/`.
+   If mise asks you to trust the config of the repository, run `mise trust` first.
 
-2. Put the binary in a directory on your `PATH`:
+3. Install sandy:
 
    ```sh
-   install -m 0755 dist/sandy ~/.local/bin/sandy
+   just install
    ```
 
-3. Make sure that `msb` runs in every directory. The mise shim of `msb` works only in a directory with a mise config for it. Use one of these methods:
+   The recipe builds the committed state of the repository, copies the binary to `~/.local/share/sandy/versions/<commit>/sandy`, and points the link `~/.local/bin/sandy` to it. The binary contains the files of `base/` and `defaults/`.
 
-   - Set `SANDY_MSB` to the full path of `msb`. Run `mise which msb` in the sandy repository to get the path, and set the variable in your shell profile.
-   - Install microsandbox for your user with the official installer. Read the script before you run it.
+   - The recipe stops if a build input (`src/`, `base/`, `defaults/`, `package.json`, `bun.lock` and some more) has uncommitted changes. The installed binary can read your Keychain, so it must come from a commit that you reviewed. `SANDY_ALLOW_DIRTY=1 just install` also installs uncommitted changes, with a `-dirty` suffix in the version name.
+   - The link points outside the repository. Thus a session in the sandy repository cannot change the installed command.
+   - The recipe does not replace a `~/.local/bin/sandy` that it did not make.
+   - `SANDY_BIN_DIR` sets another directory for the link.
 
-     ```sh
-     curl -fsSL https://install.microsandbox.dev | sh -s -- --version 0.8.5
-     ```
+Other recipes:
 
-4. Check the host: `msb doctor`.
+| Recipe | Function |
+|---|---|
+| `just versions` | List the installed versions. `*` marks the active version. |
+| `just use <version>` | Switch the link to another installed version, for example after a problem with a new version |
+| `just uninstall` | Remove the link and all installed versions. Your config, state, snapshots and Keychain entries stay. |
+
+`just install` keeps the 3 newest versions (about 130 MB each) and the active version. Each version contains its own build files, so it uses its own base snapshot. After `just use`, run `sandy doctor` to see if that snapshot still exists.
+
+If you do not use mise for microsandbox, install it with the official installer (read the script before you run it), or set `SANDY_MSB` to the full path of `msb`:
+
+```sh
+curl -fsSL https://install.microsandbox.dev | sh -s -- --version 0.8.5
+```
 
 ## First run
 
@@ -469,6 +491,8 @@ If these settings change, you must approve them again. The order of the entries 
 | `~/.local/state/sandy/backups/<project ID>.git` | The rw backups |
 | `~/.local/state/sandy/locks/` | One lock file for each running session |
 | `~/.local/share/sandy/empty` | The empty file for the masks (mode 0444) |
+| `~/.local/share/sandy/versions/<commit>/sandy` | The installed versions of sandy (`just install`) |
+| `~/.local/bin/sandy` | The link to the active version |
 | `~/.opencode/plan/<project ID>/` | The plan files of each project |
 | Keychain, service `sandy` | The credentials |
 
@@ -478,15 +502,21 @@ sandy uses `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `XDG_DATA_HOME` if they are s
 
 The pinned versions of the base snapshot are in `base/versions.conf`: the image digest, OpenCode, Claude Code and Bun.
 
-1. Change the versions in `base/versions.conf`.
-2. Build sandy again: `just build`, then install the binary again.
+1. Change the versions in `base/versions.conf`, and commit the change.
+2. Install the new version of sandy: `just install`.
 3. Build the new snapshot: `sandy build`. A change in `base/` gives a new snapshot name, so sandy uses the new snapshot automatically.
-4. Run `sandy test`.
-5. Remove old snapshots. List them with `msb snap ls`, then remove each old group:
+4. Run `sandy test`. If a check fails, go back to the earlier version with `just use <version>` (see `just versions`).
+5. Remove old snapshots when you do not need the earlier versions of sandy any more. List them with `msb snap ls`, then remove each old group:
 
    ```sh
    msb snap rm --all sandy-base-oc2.6.4-cc2.1.353-137a2570
    ```
+
+To update microsandbox:
+
+1. Change the version in `mise.toml` and run `mise lock`.
+2. Change the global entry: `mise use -g microsandbox@<version>`.
+3. Run `sandy doctor` and `sandy test`.
 
 Run `sandy test` after each update of microsandbox, OpenCode or Claude Code. microsandbox is beta software.
 
@@ -494,7 +524,8 @@ Run `sandy test` after each update of microsandbox, OpenCode or Claude Code. mic
 
 | Message or problem | Cause and fix |
 |---|---|
-| `` `msb --version` failed `` | sandy cannot run `msb`. A mise shim often causes this outside the sandy repository. Set `SANDY_MSB` to the full path of `msb`. |
+| `` `msb --version` failed `` | sandy cannot run `msb`. Outside the sandy repository, the mise shim of `msb` works only with a global entry: `mise use -g microsandbox@0.8.5`. As an alternative, set `SANDY_MSB` to the full path of `msb`. |
+| `sandy` runs an old version | Run `just versions` and `just use <version>`, or `just install` after a commit. `just install` does not install uncommitted changes. |
 | `the base snapshot … does not exist` | Run `sandy build`. |
 | `the integrity check of the base snapshot … failed` | Run `sandy build --force`. |
 | `another sandy session runs for this project` | Only one session can run for a project. Stop the other session first. |
@@ -550,12 +581,14 @@ Run `sandy test` after each update of microsandbox, OpenCode or Claude Code. mic
 | `just setup` | Install the pinned tools and the locked packages |
 | `just check` | Type check, lint, shellcheck and unit tests |
 | `just build` | Build `dist/sandy` |
+| `just install`, `just versions`, `just use`, `just uninstall` | Install sandy for your user (see [Install](#install)) |
 | `just test-integration` | Integration tests with a real microsandbox (needs the base snapshot) |
 | `SANDY_IT_CLAUDE=1 just test-integration` | Also run one prompt with the real Claude token. This uses your quota. |
 
 - `src/`: the CLI and its modules (config, scan, network, secrets, session, backup, report, doctor, self test).
 - `base/`: the files of the base snapshot (versions, build script, check script, release key of Claude Code, managed OpenCode config).
 - `defaults/`: the built-in config, presets, secret patterns and protected paths.
+- `scripts/install.sh`: the install, version switch and uninstall for your user.
 - `tests/unit/`: unit tests. `tests/integration/`: tests with real sandboxes. `tests/escape.sh`: the security checks of `sandy test`.
 
 The integration tests use the compiled binary, because `bun src/cli.ts -- x` loses the `--`. With a changed `XDG_STATE_HOME`, the mise shim of `msb` does not work, so the tests set `SANDY_MSB`.
