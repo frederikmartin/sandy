@@ -2,6 +2,7 @@
 import { chmod, lstat, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import managedConfig from "../base/managed-config.jsonc" with { type: "text" };
+import { backupWorkspace } from "./backup.ts";
 import { BUILD_ROOT_DISK, EMBEDDED_BASE, type SnapshotRef, snapshotRef } from "./base.ts";
 import { ConfigError, type SessionConfig, sizeBytes } from "./config.ts";
 import type { LoadedSession } from "./load.ts";
@@ -9,7 +10,7 @@ import { acquireLock } from "./lock.ts";
 import { formatMsb, msb, msbCommand, msbRun } from "./msb.ts";
 import { type NetworkPolicy, networkArgs, networkPolicy } from "./network.ts";
 import type { Project } from "./project.ts";
-import type { Mask } from "./scan.ts";
+import type { DependencyDir, Mask, ProtectedPath } from "./scan.ts";
 import { exportLine, msbEnvironment, type ResolvedSecrets, secretFlag } from "./secrets.ts";
 import { recordInodes, watchInodes, watchPaths } from "./watch.ts";
 
@@ -37,11 +38,24 @@ export type Mount =
       nodev?: boolean;
       hostPermissions?: "mirror";
     }
-  | { type: "tmpfs"; target: string; size: string; readonly?: boolean };
+  | { type: "tmpfs"; target: string; size: string; readonly?: boolean }
+  /** An existing named volume (here: a VM-only disk volume over a dependency folder) */
+  | { type: "named"; name: string; target: string };
+
+/** A VM-only disk volume over a dependency folder (rw mode). */
+export interface DependencyVolume {
+  name: string;
+  path: string;
+  rel: string;
+  /** True if sandy must create the folder on the host as the mount point */
+  createMountPoint: boolean;
+}
 
 export interface SessionPlan {
   project: Project;
   config: SessionConfig;
+  /** ~/.local/state/sandy */
+  stateDir: string;
   runId: string;
   runDir: string;
   sandboxfilePath: string;
@@ -53,7 +67,11 @@ export interface SessionPlan {
   workdir: string;
   snapshot: SnapshotRef;
   masks: Mask[];
-  /** Paths whose inode must not change during the session: the masks and their parents */
+  /** rw mode: paths with a read-only mount */
+  protectedPaths: ProtectedPath[];
+  /** rw mode: VM-only disk volumes over the dependency folders */
+  volumes: DependencyVolume[];
+  /** Paths whose inode must not change during the session: masks, protected paths, parents */
   watchPaths: string[];
   mounts: Mount[];
   env: Record<string, string>;
@@ -76,6 +94,10 @@ export interface PlanOptions {
   now?: Date;
   /** Secret masks from the workspace scan */
   masks?: readonly Mask[];
+  /** rw mode: protected paths from the workspace scan */
+  protectedPaths?: readonly ProtectedPath[];
+  /** rw mode: dependency folders from the workspace scan */
+  dependencyDirs?: readonly DependencyDir[];
   /** The empty read-only host file that covers each masked file */
   emptyFile?: string;
 }
@@ -117,6 +139,9 @@ export function runIdFor(sandboxName: string, now: Date): string {
   const time = `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
   return `${sandboxName}-${date}-${time}`;
 }
+
+/** The volumes of a project are named <prefix><n>. */
+export const volumePrefix = (projectId: string): string => `sandy-${projectId}-`;
 
 const exists = (path: string): Promise<boolean> =>
   lstat(path).then(
@@ -167,8 +192,24 @@ export async function planSession(
   const masks = [...(options.masks ?? [])];
   if (masks.length > 0 && !options.emptyFile)
     throw new Error("planSession: masks need the empty file");
+  const rw = config.workspace.mode === "rw";
+  // rw mode: the protected paths are read-only, and each dependency folder gets an empty
+  // VM-only disk volume. In ro mode, the whole workspace is read-only anyway.
+  const protectedPaths = rw ? [...(options.protectedPaths ?? [])] : [];
+  const volumes: DependencyVolume[] = rw
+    ? (options.dependencyDirs ?? []).map((d, i) => ({
+        name: `${volumePrefix(project.id)}${i + 1}`,
+        path: d.path,
+        rel: d.rel,
+        createMountPoint: !d.exists,
+      }))
+    : [];
   const mounts: Mount[] = [
     workspace,
+    ...protectedPaths.map(
+      (p): Mount => ({ type: "bind", source: p.path, target: p.path, readonly: true, nodev: true }),
+    ),
+    ...volumes.map((v): Mount => ({ type: "named", name: v.name, target: v.path })),
     ...maskMounts(masks, options.emptyFile ?? ""),
     // Plan files: a host directory outside the workspace, writable in both modes.
     {
@@ -216,6 +257,7 @@ export async function planSession(
   return {
     project,
     config,
+    stateDir: options.stateDir,
     runId,
     runDir,
     sandboxfilePath,
@@ -226,10 +268,13 @@ export async function planSession(
     workdir,
     snapshot,
     masks,
-    watchPaths: watchPaths(
-      project.root,
-      masks.map((m) => m.path),
-    ),
+    protectedPaths,
+    volumes,
+    // A host-side replacement removes a mask or a protected file mount in the guest.
+    watchPaths: watchPaths(project.root, [
+      ...masks.map((m) => m.path),
+      ...protectedPaths.map((p) => p.path),
+    ]),
     mounts,
     env: { ...BASE_ENV, ...config.env },
     network,
@@ -251,6 +296,7 @@ export function execArgs(plan: SessionPlan, tty: boolean): string[] {
 const q = (value: string): string => JSON.stringify(value);
 
 function renderMount(m: Mount): string[] {
+  if (m.type === "named") return [`  - named: ${q(m.name)}`, `    target: ${q(m.target)}`];
   if (m.type === "tmpfs") {
     return [
       `  - tmpfs: { size: ${q(m.size)} }`,
@@ -348,6 +394,55 @@ async function saveSandboxLog(plan: SessionPlan): Promise<void> {
     await writeFile(join(plan.runDir, "sandbox.log"), logs.stdout, { mode: 0o600 });
 }
 
+/**
+ * Remove the volumes of this project from earlier sessions (a crash can leave them). The lock
+ * makes sure that no other session of this project uses them.
+ */
+export async function removeStaleVolumes(projectId: string): Promise<string[]> {
+  const list = await msbRun(["volume", "ls", "--format", "json"], { capture: true });
+  if (list.code !== 0) return [];
+  let volumes: { name?: unknown }[];
+  try {
+    volumes = JSON.parse(list.stdout);
+  } catch {
+    return []; // no volumes: msb prints a message instead of JSON
+  }
+  const stale = volumes
+    .map((v) => v.name)
+    .filter((n): n is string => typeof n === "string" && n.startsWith(volumePrefix(projectId)));
+  for (const name of stale) await msbRun(["volume", "rm", name], { capture: true });
+  return stale;
+}
+
+/** Create the mount points on the host and the empty disk volumes. */
+async function createVolumes(plan: SessionPlan): Promise<void> {
+  for (const v of plan.volumes) {
+    if (v.createMountPoint) await mkdir(v.path, { recursive: true });
+    await msb(
+      ["volume", "create", v.name, "--kind", "disk", "--size", plan.config.workspace.vmOnlySize],
+      { capture: true },
+    );
+  }
+}
+
+/** The root directory of a new ext4 volume belongs to root. Give it to the sandbox user. */
+async function chownVolumes(plan: SessionPlan): Promise<void> {
+  if (plan.volumes.length === 0) return;
+  await msb(
+    [
+      "exec",
+      "--user",
+      "root",
+      plan.project.sandboxName,
+      "--",
+      "chown",
+      "node:node",
+      ...plan.volumes.map((v) => v.path),
+    ],
+    { capture: true },
+  );
+}
+
 /** Check that the snapshot exists and that its integrity is correct. */
 async function checkSnapshot(snapshot: SnapshotRef): Promise<void> {
   const verify = await msbRun(
@@ -391,10 +486,31 @@ export async function runSession(plan: SessionPlan, options: RunOptions): Promis
 
   let changed: string[] | undefined;
   let stopWatch = () => {};
+  let volumesStarted = false;
 
   try {
     await writeRunFiles(plan, options.tty);
     await checkSnapshot(plan.snapshot);
+    if (signal) return 128 + SIGNALS[signal];
+
+    if (plan.config.workspace.mode === "rw") {
+      const stale = await removeStaleVolumes(plan.project.id);
+      if (stale.length > 0) options.log(`sandy: removed old volumes: ${stale.join(", ")}`);
+      // The backup comes first: an rw session without a backup does not start.
+      const backup = await backupWorkspace({
+        stateDir: plan.stateDir,
+        projectId: plan.project.id,
+        workspace: plan.project.root,
+        runId: plan.runId,
+        runDir: plan.runDir,
+        excludeDirs: plan.config.workspace.vmOnlyDirs,
+      });
+      options.log(
+        `sandy: backup ${backup.pre.slice(0, 12)}. To undo this session: sandy restore ${plan.runId}`,
+      );
+      volumesStarted = true;
+      await createVolumes(plan);
+    }
     if (signal) return 128 + SIGNALS[signal];
 
     // Record the inodes before the start, and stop the sandbox at once at the first change.
@@ -423,6 +539,7 @@ export async function runSession(plan: SessionPlan, options: RunOptions): Promis
     }
     if (changed) return EXIT_HOST_CHANGE;
     if (signal) return 128 + SIGNALS[signal];
+    await chownVolumes(plan);
 
     exec = Bun.spawn([msbCommand(), ...execArgs(plan, options.tty)], {
       stdin: "inherit",
@@ -444,6 +561,13 @@ export async function runSession(plan: SessionPlan, options: RunOptions): Promis
           ? `sandy: sandbox ${plan.project.sandboxName} removed`
           : `sandy: check \`msb ls\`: removing ${plan.project.sandboxName} returned exit code ${removed.code}`,
       );
+    }
+    // The volumes come after the sandbox: msb does not remove a volume that a sandbox uses.
+    if (volumesStarted) {
+      for (const v of plan.volumes) {
+        const r = await msbRun(["volume", "rm", v.name], { capture: true });
+        if (r.code !== 0) options.log(`sandy: check \`msb volume ls\`: removing ${v.name} failed`);
+      }
     }
     await lock.release();
     for (const [name, handler] of handlers) process.off(name, handler);

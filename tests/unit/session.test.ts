@@ -235,6 +235,67 @@ describe("masks", () => {
   });
 });
 
+describe("rw mode", () => {
+  const rwPlan = async () => {
+    const paths = sandyPaths({}, home);
+    const loaded = await loadSession({ cwd: ws, paths, home, flags: { mode: "rw" } });
+    return planSession(loaded, {
+      stateDir: paths.state,
+      cwd: ws,
+      protectedPaths: [
+        { path: join(ws, ".git"), rel: ".git", kind: "dir" },
+        { path: join(ws, ".sandy.jsonc"), rel: ".sandy.jsonc", kind: "file" },
+      ],
+      dependencyDirs: [
+        { path: join(ws, "node_modules"), rel: "node_modules", exists: true },
+        { path: join(ws, "packages/a/.venv"), rel: "packages/a/.venv", exists: false },
+      ],
+    });
+  };
+
+  test("protected paths are read-only mounts, dependency folders are named volumes", async () => {
+    const p = await rwPlan();
+    expect(p.mounts.slice(1, 5)).toEqual([
+      {
+        type: "bind",
+        source: join(ws, ".git"),
+        target: join(ws, ".git"),
+        readonly: true,
+        nodev: true,
+      },
+      {
+        type: "bind",
+        source: join(ws, ".sandy.jsonc"),
+        target: join(ws, ".sandy.jsonc"),
+        readonly: true,
+        nodev: true,
+      },
+      { type: "named", name: `sandy-${p.project.id}-1`, target: join(ws, "node_modules") },
+      { type: "named", name: `sandy-${p.project.id}-2`, target: join(ws, "packages/a/.venv") },
+    ]);
+    expect(p.volumes.map((v) => v.createMountPoint)).toEqual([false, true]);
+    expect(p.watchPaths).toContain(join(ws, ".git"));
+    expect(p.watchPaths).toContain(join(ws, ".sandy.jsonc"));
+    expect(renderSandboxfile(p)).toContain(
+      `  - named: "sandy-${p.project.id}-1"\n    target: "${join(ws, "node_modules")}"\n`,
+    );
+  });
+
+  test("ro mode ignores protected paths and dependency folders", async () => {
+    const paths = sandyPaths({}, home);
+    const loaded = await loadSession({ cwd: ws, paths, home });
+    const p = await planSession(loaded, {
+      stateDir: paths.state,
+      cwd: ws,
+      protectedPaths: [{ path: join(ws, ".git"), rel: ".git", kind: "dir" }],
+      dependencyDirs: [{ path: join(ws, "node_modules"), rel: "node_modules", exists: true }],
+    });
+    expect(p.protectedPaths).toEqual([]);
+    expect(p.volumes).toEqual([]);
+    expect(p.mounts.some((m) => m.type === "named")).toBe(false);
+  });
+});
+
 describe("rootDiskArgs", () => {
   test("no flag for the build size, the size for a larger disk, an error for a smaller one", () => {
     expect(rootDiskArgs("16G")).toEqual([]);

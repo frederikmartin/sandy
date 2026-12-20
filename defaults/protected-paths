@@ -1,0 +1,28 @@
+# Default protected paths of sandy (gitignore syntax). sandy embeds this file.
+# In rw mode, each path that exists gets a read-only mount over it. These paths run code or
+# change behavior on the host later. If a path does not exist, the agent can create it; the
+# session report then shows it.
+# Set workspace.protectedPaths in the global config to use your own file instead.
+# A project adds paths with workspace.extraProtectedPaths in .sandy.jsonc.
+
+# Git: hooks, config and history. A directory mount stays when Git on the host writes the
+# config; a file mount over .git/config would not. Without a slash, the pattern also matches
+# the .git file of a worktree.
+.git
+
+# Config of sandy and of agents on the host
+.sandy.jsonc
+opencode.json
+opencode.jsonc
+.opencode/
+.claude/
+
+# Editors
+.vscode/
+.idea/
+
+# CI and Git hooks
+.github/workflows/
+.gitlab-ci.yml
+.husky/
+.pre-commit-config.yaml

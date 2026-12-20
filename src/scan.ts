@@ -1,8 +1,11 @@
-// Find the secret files and directories in the workspace. Each one gets a mask in the VM:
-// an empty read-only file over a file, an empty read-only tmpfs over a directory.
+// Scan the workspace. Every mode: find the secret files and directories; each one gets a mask in
+// the VM (an empty read-only file over a file, an empty read-only tmpfs over a directory).
+// rw mode: also find the protected paths (a read-only mount over each one) and the dependency
+// folders (a VM-only disk volume over each one).
 import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
-import { isAbsolute, join, relative } from "node:path";
+import { basename, isAbsolute, join, relative } from "node:path";
 import ignore from "ignore";
+import protectedPathsText from "../defaults/protected-paths" with { type: "text" };
 import secretPatternsText from "../defaults/secret-patterns" with { type: "text" };
 import { ConfigError, readOptional, type SessionConfig } from "./config.ts";
 
@@ -15,6 +18,14 @@ export const MAX_MASKS = 500;
  */
 const ALWAYS_SKIP: ReadonlySet<string> = new Set([".git"]);
 
+/** A manifest in the workspace root means that its dependency folder will exist. */
+const ROOT_MANIFESTS: readonly (readonly [string, string])[] = [
+  ["package.json", "node_modules"],
+  ["pyproject.toml", ".venv"],
+  ["requirements.txt", ".venv"],
+  ["Cargo.toml", "target"],
+];
+
 export interface Mask {
   /** Absolute host path, which is also the guest path */
   path: string;
@@ -25,8 +36,25 @@ export interface Mask {
   reason: string;
 }
 
+export interface ProtectedPath {
+  path: string;
+  rel: string;
+  kind: "file" | "dir";
+}
+
+export interface DependencyDir {
+  path: string;
+  rel: string;
+  /** False if sandy must create the folder on the host as the mount point */
+  exists: boolean;
+}
+
 export interface ScanResult {
   masks: Mask[];
+  /** rw mode only */
+  protectedPaths: ProtectedPath[];
+  /** rw mode only */
+  dependencyDirs: DependencyDir[];
   warnings: string[];
 }
 
@@ -39,19 +67,41 @@ export interface Matcher {
   dir(rel: string): boolean;
 }
 
-/** The secret patterns: the configured file or the built-in list, then the project patterns. */
-export async function loadSecretPatterns(config: SessionConfig): Promise<string> {
-  let base = secretPatternsText;
-  if (config.workspace.secretPatterns) {
-    const content = await readOptional(config.workspace.secretPatterns);
-    if (content === undefined) {
-      throw new ConfigError(
-        `workspace.secretPatterns: the file ${config.workspace.secretPatterns} does not exist`,
-      );
-    }
+/** A pattern list: the configured file or the built-in list, then the project patterns. */
+async function loadPatterns(
+  key: string,
+  configured: string | undefined,
+  builtin: string,
+  extra: readonly string[],
+): Promise<string> {
+  let base = builtin;
+  if (configured) {
+    const content = await readOptional(configured);
+    if (content === undefined)
+      throw new ConfigError(`${key}: the file ${configured} does not exist`);
     base = content;
   }
-  return [base, ...config.workspace.extraSecretPatterns].join("\n");
+  return [base, ...extra].join("\n");
+}
+
+export function loadSecretPatterns(config: SessionConfig): Promise<string> {
+  const ws = config.workspace;
+  return loadPatterns(
+    "workspace.secretPatterns",
+    ws.secretPatterns,
+    secretPatternsText,
+    ws.extraSecretPatterns,
+  );
+}
+
+export function loadProtectedPaths(config: SessionConfig): Promise<string> {
+  const ws = config.workspace;
+  return loadPatterns(
+    "workspace.protectedPaths",
+    ws.protectedPaths,
+    protectedPathsText,
+    ws.extraProtectedPaths,
+  );
 }
 
 /** A matcher with gitignore rules. Paths are relative, with /. */
@@ -98,30 +148,65 @@ async function walk(
 }
 
 const inside = (rel: string): boolean => rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+const under = (rel: string, dirs: Iterable<string>): boolean => {
+  for (const d of dirs) if (rel.startsWith(`${d}/`)) return true;
+  return false;
+};
+const byRel = <T extends { rel: string }>(a: T, b: T) =>
+  a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0;
 
-/** Find the paths to mask. */
-export async function scanWorkspace(
-  root: string,
-  matcher: Matcher,
-  skipScan: readonly string[],
-): Promise<ScanResult> {
-  const skip = new Set(skipScan);
+export interface ScanOptions {
+  secrets: Matcher;
+  skipScan: readonly string[];
+  /** rw mode: the protected paths */
+  protect?: Matcher;
+  /** rw mode: the names of the dependency folders */
+  vmOnlyDirs?: readonly string[];
+}
+
+/** Find the paths to mask, and in rw mode the paths to protect and the dependency folders. */
+export async function scanWorkspace(root: string, options: ScanOptions): Promise<ScanResult> {
+  const { secrets, protect } = options;
+  const skip = new Set(options.skipScan);
+  const vmOnly = new Set(options.vmOnlyDirs ?? []);
   const warnings: string[] = [];
   const masks = new Map<string, Mask>();
-  const add = (rel: string, kind: Mask["kind"], reason: string) => {
+  const addMask = (rel: string, kind: Mask["kind"], reason: string) => {
     if (!masks.has(rel)) masks.set(rel, { path: join(root, rel), rel, kind, reason });
   };
+  const protectedPaths = new Map<string, ProtectedPath>();
+  const protectedDirs = new Set<string>();
+  const dependencyDirs = new Map<string, DependencyDir>();
   const symlinks: string[] = [];
 
   await walk(
     root,
     skip,
     (rel, kind) => {
-      if (kind === "symlink") symlinks.push(rel);
-      else if (kind === "dir" && matcher.dir(rel)) {
-        add(rel, "dir", "pattern");
-        return "skip";
-      } else if (kind === "file" && matcher.file(rel)) add(rel, "file", "pattern");
+      if (kind === "symlink") {
+        symlinks.push(rel);
+        return undefined;
+      }
+      if (kind === "dir") {
+        if (secrets.dir(rel)) {
+          addMask(rel, "dir", "pattern");
+          return "skip";
+        }
+        if (vmOnly.has(basename(rel))) {
+          dependencyDirs.set(rel, { path: join(root, rel), rel, exists: true });
+          return "skip";
+        }
+        if (protect && !under(rel, protectedDirs) && protect.dir(rel)) {
+          protectedPaths.set(rel, { path: join(root, rel), rel, kind: "dir" });
+          protectedDirs.add(rel);
+        }
+        // The walk also enters a protected directory: it can contain secrets.
+        return undefined;
+      }
+      if (secrets.file(rel)) addMask(rel, "file", "pattern");
+      else if (protect && !under(rel, protectedDirs) && protect.file(rel)) {
+        protectedPaths.set(rel, { path: join(root, rel), rel, kind: "file" });
+      }
       return undefined;
     },
     warnings,
@@ -141,8 +226,9 @@ export async function scanWorkspace(
     const info = await stat(target);
     const kind = info.isDirectory() ? "dir" : info.isFile() ? "file" : undefined;
     if (!kind) continue;
-    const test = kind === "dir" ? matcher.dir : matcher.file;
-    if (test(rel) || test(targetRel)) add(targetRel, kind, `target of the symbolic link ${rel}`);
+    const test = kind === "dir" ? secrets.dir : secrets.file;
+    if (test(rel) || test(targetRel))
+      addMask(targetRel, kind, `target of the symbolic link ${rel}`);
   }
 
   // A hard link shows the same content under another name. Mask the other names too.
@@ -171,7 +257,7 @@ export async function scanWorkspace(
       const entry = linked.get(`${info.dev}:${info.ino}`);
       if (!entry) continue;
       entry.found += 1;
-      if (rel !== entry.rel) add(rel, "file", `hard link of ${entry.rel}`);
+      if (rel !== entry.rel) addMask(rel, "file", `hard link of ${entry.rel}`);
     }
     for (const entry of linked.values()) {
       if (entry.found < entry.links) {
@@ -182,18 +268,38 @@ export async function scanWorkspace(
     }
   }
 
-  // A mask inside a masked directory is not necessary.
-  const dirs = [...masks.values()].filter((m) => m.kind === "dir").map((m) => `${m.rel}/`);
-  const result = [...masks.values()]
-    .filter((m) => !dirs.some((d) => m.rel.startsWith(d)))
-    .sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+  // A manifest in the root adds its dependency folder, also before the first install.
+  for (const [manifest, dir] of ROOT_MANIFESTS) {
+    if (!vmOnly.has(dir) || dependencyDirs.has(dir)) continue;
+    const info = await lstat(join(root, manifest)).catch(() => undefined);
+    if (!info?.isFile()) continue;
+    const existing = await lstat(join(root, dir)).catch(() => undefined);
+    if (existing && !existing.isDirectory()) {
+      warnings.push(`${dir} is not a directory, so it cannot get a dependency volume`);
+      continue;
+    }
+    dependencyDirs.set(dir, { path: join(root, dir), rel: dir, exists: existing !== undefined });
+  }
 
-  if (result.length > MAX_MASKS) {
+  // A mask inside a masked directory or inside a dependency folder is not necessary: the
+  // directory mask or the empty volume hides the path already.
+  const covers = [
+    ...[...masks.values()].filter((m) => m.kind === "dir").map((m) => m.rel),
+    ...dependencyDirs.keys(),
+  ];
+  const maskList = [...masks.values()].filter((m) => !under(m.rel, covers)).sort(byRel);
+
+  if (maskList.length > MAX_MASKS) {
     throw new ScanError(
-      `${result.length} secret masks, more than ${MAX_MASKS}. Add large folders without secrets to workspace.skipScan, or make the patterns more exact.`,
+      `${maskList.length} secret masks, more than ${MAX_MASKS}. Add large folders without secrets to workspace.skipScan, or make the patterns more exact.`,
     );
   }
-  return { masks: result, warnings };
+  return {
+    masks: maskList,
+    protectedPaths: [...protectedPaths.values()].sort(byRel),
+    dependencyDirs: [...dependencyDirs.values()].sort(byRel),
+    warnings,
+  };
 }
 
 /** A warning if .git/config has credentials in a remote URL (://user:token@host). */
@@ -210,10 +316,19 @@ export async function gitConfigWarning(root: string): Promise<string | undefined
   return undefined;
 }
 
-/** Scan the workspace of a session: masks and warnings. */
+/** Scan the workspace of a session. */
 export async function scanSecrets(root: string, config: SessionConfig): Promise<ScanResult> {
-  const matcher = createMatcher(await loadSecretPatterns(config));
-  const result = await scanWorkspace(root, matcher, config.workspace.skipScan);
+  const rw = config.workspace.mode === "rw";
+  const result = await scanWorkspace(root, {
+    secrets: createMatcher(await loadSecretPatterns(config)),
+    skipScan: config.workspace.skipScan,
+    ...(rw
+      ? {
+          protect: createMatcher(await loadProtectedPaths(config)),
+          vmOnlyDirs: config.workspace.vmOnlyDirs,
+        }
+      : {}),
+  });
   const git = await gitConfigWarning(root);
-  return git ? { masks: result.masks, warnings: [...result.warnings, git] } : result;
+  return git ? { ...result, warnings: [...result.warnings, git] } : result;
 }

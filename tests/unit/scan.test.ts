@@ -173,14 +173,18 @@ describe("hard links", () => {
 describe("limits and warnings", () => {
   test("too many masks is an error", async () => {
     await files(Array.from({ length: MAX_MASKS + 1 }, (_, i) => `k/${i}.key`));
-    await expect(scanWorkspace(ws, createMatcher("*.key"), [])).rejects.toThrow(ScanError);
+    await expect(
+      scanWorkspace(ws, { secrets: createMatcher("*.key"), skipScan: [] }),
+    ).rejects.toThrow(ScanError);
   });
 
   test("a mask inside a masked directory is dropped", async () => {
     await files(["secret-dir/.env"]);
     await symlink("secret-dir/.env", join(ws, "x.key"));
     expect(
-      (await scanWorkspace(ws, createMatcher("secret-dir/\n*.key"), [])).masks.map((m) => m.rel),
+      (
+        await scanWorkspace(ws, { secrets: createMatcher("secret-dir/\n*.key"), skipScan: [] })
+      ).masks.map((m) => m.rel),
     ).toEqual(["secret-dir"]);
   });
 
@@ -196,5 +200,82 @@ describe("limits and warnings", () => {
       '[remote "origin"]\n\turl = https://github.com/me/x.git\n',
     );
     expect(await gitConfigWarning(ws)).toBeUndefined();
+  });
+});
+
+describe("rw mode", () => {
+  const rwConfig = () => {
+    const c = config();
+    c.workspace.mode = "rw";
+    return c;
+  };
+  const scanRw = async () => {
+    const r = await scanSecrets(ws, rwConfig());
+    return {
+      masks: r.masks.map((m) => m.rel),
+      protected: r.protectedPaths.map((p) => (p.kind === "dir" ? `${p.rel}/` : p.rel)),
+      deps: r.dependencyDirs.map((d) => `${d.rel}${d.exists ? "" : " (new)"}`),
+    };
+  };
+
+  test("finds the protected paths at any depth, but not inside a protected directory", async () => {
+    await files([
+      ".git/",
+      ".vscode/settings.json",
+      ".github/workflows/ci.yml",
+      "packages/a/opencode.json",
+      ".sandy.jsonc",
+      "src/x.ts",
+    ]);
+    expect((await scanRw()).protected).toEqual([
+      ".git/",
+      ".github/workflows/",
+      ".sandy.jsonc",
+      ".vscode/",
+      "packages/a/opencode.json",
+    ]);
+  });
+
+  test("a secret wins over a protected path, also inside a protected directory", async () => {
+    await files([".envrc", ".vscode/secrets.json", ".vscode/launch.json"]);
+    const r = await scanRw();
+    expect(r.masks).toEqual([".envrc", ".vscode/secrets.json"]);
+    expect(r.protected).toEqual([".vscode/"]);
+  });
+
+  test("protects the .git file of a worktree", async () => {
+    await writeFile(join(ws, ".git"), "gitdir: /somewhere/else\n");
+    expect((await scanRw()).protected).toEqual([".git"]);
+  });
+
+  test("finds dependency folders at any depth and does not enter them", async () => {
+    await files([
+      "node_modules/a/.env",
+      "packages/b/node_modules/x.js",
+      "py/.venv/bin/python",
+      "src/.env",
+    ]);
+    const r = await scanRw();
+    expect(r.deps).toEqual(["node_modules", "packages/b/node_modules", "py/.venv"]);
+    expect(r.masks).toEqual(["src/.env"]);
+  });
+
+  test("a manifest in the root adds its dependency folder before the first install", async () => {
+    await files(["package.json", "requirements.txt", "Cargo.toml"]);
+    expect((await scanRw()).deps).toEqual([".venv (new)", "node_modules (new)", "target (new)"]);
+  });
+
+  test("a mask inside a dependency folder is dropped, because the volume hides it", async () => {
+    await files(["node_modules/x/.env"]);
+    await symlink("node_modules/x/.env", join(ws, "local.env"));
+    expect((await scanRw()).masks).toEqual([]);
+    expect(await masked()).toEqual(["node_modules/x/.env"]);
+  });
+
+  test("ro mode finds no protected paths and no dependency folders", async () => {
+    await files([".vscode/settings.json", "package.json", "node_modules/a.js"]);
+    const r = await scanSecrets(ws, config());
+    expect(r.protectedPaths).toEqual([]);
+    expect(r.dependencyDirs).toEqual([]);
   });
 });

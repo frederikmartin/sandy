@@ -2,9 +2,11 @@
 // sandy: start OpenCode in a microsandbox microVM.
 
 import { homedir } from "node:os";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 import pkg from "../package.json" with { type: "json" };
 import { approvalItems, approvalStatus, approve, readApprovals } from "./approvals.ts";
+import { applyRestore, planRestore, readBackupRecord } from "./backup.ts";
 import { buildBase } from "./base.ts";
 import { applyProject, type Mode } from "./config.ts";
 import { loadGlobal, loadProjectConfig, loadSession } from "./load.ts";
@@ -42,6 +44,7 @@ Usage:
   sandy token set claude              Store the token of \`claude setup-token\` in the Keychain.
                                       Paste it, or pipe it: pbpaste | sandy token set claude
   sandy token set NAME                Store the value of another keychain: secret
+  sandy restore RUN-ID                Undo an rw session: restore the backup from its start
   sandy --version                     Print the version
   sandy --help                        Print this help
 `;
@@ -137,6 +140,7 @@ export async function main(
   if (first === "build") return build(rest, io, ctx);
   if (first === "approve") return approveCommand(rest, io, ctx);
   if (first === "token") return tokenCommand(rest, io, ctx);
+  if (first === "restore") return restoreCommand(rest, io, ctx);
   return session(argv, io, ctx);
 }
 
@@ -187,6 +191,17 @@ function dryRunText(plan: SessionPlan, tty: boolean): string {
     `# Snapshot: ${plan.snapshot.group} (checkpoint ${plan.snapshot.checkpoint})`,
     `# Masks:    ${plan.masks.length === 0 ? "none" : plan.masks.length}`,
     ...plan.masks.map((m) => `#   ${m.kind === "dir" ? `${m.rel}/` : m.rel}  (${m.reason})`),
+    ...(plan.config.workspace.mode === "rw"
+      ? [
+          `# Read-only: ${plan.protectedPaths.length === 0 ? "none" : plan.protectedPaths.length}`,
+          ...plan.protectedPaths.map((p) => `#   ${p.kind === "dir" ? `${p.rel}/` : p.rel}`),
+          `# VM-only:  ${plan.volumes.length === 0 ? "none" : `${plan.volumes.length} (${plan.config.workspace.vmOnlySize} disk volumes)`}`,
+          ...plan.volumes.map(
+            (v) =>
+              `#   ${v.rel}/  (${v.name}${v.createMountPoint ? ", sandy creates the empty folder" : ""})`,
+          ),
+        ]
+      : []),
     `# Network:  allow ${plan.network.allowed.join(", ") || "nothing"}`,
     ...(plan.network.denied.length > 0
       ? [`#           deny ${plan.network.denied.join(", ")}`]
@@ -231,6 +246,8 @@ async function session(args: readonly string[], io: Io, ctx: Context): Promise<n
       cwd: ctx.cwd,
       command: parsed.command,
       masks: scan.masks,
+      protectedPaths: scan.protectedPaths,
+      dependencyDirs: scan.dependencyDirs,
       emptyFile: await ensureEmptyFile(paths.share),
     });
     if (parsed.dryRun) {
@@ -251,6 +268,49 @@ async function session(args: readonly string[], io: Io, ctx: Context): Promise<n
     });
   } catch (error) {
     io.err(`sandy: ${message(error)}\n`);
+    return 1;
+  }
+}
+
+/** sandy restore <run-id>: restore the workspace to the state before an rw session. */
+async function restoreCommand(args: readonly string[], io: Io, ctx: Context): Promise<number> {
+  const [runId, ...extra] = args;
+  if (!runId || extra.length > 0 || !/^[A-Za-z0-9._-]+$/.test(runId)) {
+    io.err(
+      "sandy restore: use `sandy restore <run-id>`. The run ID is in the output of the session.\n",
+    );
+    return 2;
+  }
+  try {
+    const paths = sandyPaths(ctx.env, ctx.home);
+    const record = await readBackupRecord(join(paths.state, "runs", runId));
+    const plan = await planRestore(record);
+    const { modified, deleted, added } = plan.changes;
+    if (modified.length + deleted.length + added.length === 0) {
+      io.out(`${record.workspace} has no changes since the start of ${runId}.\n`);
+      return 0;
+    }
+    const lines = [
+      `Restore ${record.workspace} to the state before ${runId} (backup ${record.pre.slice(0, 12)}):`,
+      ...modified.map((p) => `  restore  ${p}`),
+      ...deleted.map((p) => `  restore  ${p}  (deleted since)`),
+      ...added.map((p) => `  remove   ${p}  (added since)`),
+      "",
+      `The current state is saved first (${plan.current.slice(0, 12)} in ${record.gitDir}).`,
+      "Files that .gitignore ignores and the dependency folders are not changed.",
+      "",
+    ];
+    io.out(`${lines.join("\n")}\n`);
+    const answer = (await io.ask("Restore these files? [y/N] "))?.trim().toLowerCase();
+    if (answer !== "y" && answer !== "yes") {
+      io.err("Not restored.\n");
+      return 1;
+    }
+    await applyRestore(plan);
+    io.out("Restored.\n");
+    return 0;
+  } catch (error) {
+    io.err(`sandy restore: ${message(error)}\n`);
     return 1;
   }
 }

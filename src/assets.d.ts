@@ -11,6 +11,10 @@ declare module "*.jsonc" {
   const text: string;
   export default text;
 }
+declare module "*/protected-paths" {
+  const text: string;
+  export default text;
+}
 declare module "*/secret-patterns" {
   const text: string;
   export default text;
