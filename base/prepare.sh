@@ -43,6 +43,19 @@ for d in .cache .config .local .local/share .local/state .claude .opencode .open
   install -d -o node -g node -m 0700 "/home/node/$d"
 done
 
+echo "== connect the claude-agent provider"
+# Without this record, OpenCode offers no claude-agent model. The record holds no secret,
+# only {"type":"external","methodID":"claude-login"}: Claude Code keeps the login, and each
+# session gives Claude Code a placeholder token.
+su node -s /bin/sh -c 'export HOME=/home/node; cd "$HOME" && opencode auth login claude-agent --standalone </dev/null'
+# The login can start Claude Code, which writes its own state, also after opencode exits.
+# Stop all processes of node first, then delete the state. Keep only opencode.db.
+pkill -KILL -u node || true
+sleep 1
+# .claude.json* also matches the temporary files of an interrupted write.
+rm -rf /home/node/.local/share/opencode/log /home/node/.claude.json* /home/node/.cache/claude-cli-nodejs
+find /home/node/.claude -mindepth 1 -delete
+
 echo "== cleanup"
 rm -rf /root/.npm /root/.cache /root/.config /tmp/* /var/tmp/*
 

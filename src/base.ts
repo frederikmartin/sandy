@@ -255,14 +255,24 @@ export async function buildBase(options: BuildOptions): Promise<SnapshotRef> {
   await mkdir(buildDir, { recursive: true, mode: 0o700 });
   await writeFile(keyPath, files.claudeKey, { mode: 0o644 });
 
+  let snapshotCreated = false;
   try {
     for (const step of steps) {
       log(`sandy: ${step.title}`);
       const started = performance.now();
       await msb(step.args, step.input ? { input: step.input.text } : {});
+      if (step.args[0] === "snap" && step.args[1] === "create") snapshotCreated = true;
       if (step.timed)
         log(`sandy: ${step.title}: ${((performance.now() - started) / 1000).toFixed(1)} s`);
     }
+  } catch (error) {
+    // A snapshot that failed a later check must not stay. Otherwise the next build
+    // finds it with correct integrity and uses it.
+    if (snapshotCreated) {
+      log(`sandy: remove the snapshot ${ref.group}, because a check failed`);
+      await msbRun(["snap", "rm", ref.group, "--all"], { capture: true });
+    }
+    throw error;
   } finally {
     // Remove the sandboxes also after an error. A missing sandbox is not an error here.
     for (const name of [BUILD_SANDBOX, CHECK_SANDBOX]) {
