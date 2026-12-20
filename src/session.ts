@@ -391,7 +391,7 @@ export interface RunOptions {
   capture?: { stdout: string };
   /** Called when the sandbox runs, before the command starts */
   onStarted?: () => void;
-  /** Print and save the session report (default: true) */
+  /** Print and save the session report, and show the undo command (default: true) */
   report?: boolean;
 }
 
@@ -542,8 +542,11 @@ export async function runSession(plan: SessionPlan, options: RunOptions): Promis
         runDir: plan.runDir,
         excludeDirs: plan.config.workspace.vmOnlyDirs,
       });
+      // Without a report (sandy test), the undo hint is also left out: the state goes away.
       options.log(
-        `sandy: backup ${backup.pre.slice(0, 12)}. To undo this session: sandy restore ${plan.runId}`,
+        options.report === false
+          ? `sandy: backup ${backup.pre.slice(0, 12)}`
+          : `sandy: backup ${backup.pre.slice(0, 12)}. To undo this session: sandy restore ${plan.runId}`,
       );
       volumesStarted = true;
       await createVolumes(plan);

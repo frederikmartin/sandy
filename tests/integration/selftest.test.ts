@@ -24,6 +24,9 @@ test(
     expect(run.stdout).toContain("escape: pass (ro)");
     expect(run.stdout).toContain("escape: pass (rw)");
     expect(run.stdout).toContain("sandy test: all checks pass");
+    // The test removes its state, so it must not show an undo command.
+    expect(run.stderr).toContain("sandy: backup ");
+    expect(run.stderr).not.toContain("sandy restore");
     expect(msbList()).not.toContain("sandy-workspace-");
     expect(Bun.spawnSync([MSB, "volume", "ls"]).stdout.toString()).not.toContain(
       "sandy-workspace-",
