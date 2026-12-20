@@ -9,6 +9,7 @@ import { approvalItems, approvalStatus, approve, readApprovals } from "./approva
 import { applyRestore, planRestore, readBackupRecord } from "./backup.ts";
 import { buildBase } from "./base.ts";
 import { applyProject, type Mode } from "./config.ts";
+import { doctor } from "./doctor.ts";
 import { loadGlobal, loadProjectConfig, loadSession } from "./load.ts";
 import { sandyPaths } from "./paths.ts";
 import { resolveProject } from "./project.ts";
@@ -21,6 +22,7 @@ import {
   type SecretContext,
   storeKeychain,
 } from "./secrets.ts";
+import { selfTest } from "./selftest.ts";
 import {
   ensureEmptyFile,
   planSession,
@@ -45,6 +47,10 @@ Usage:
                                       Paste it, or pipe it: pbpaste | sandy token set claude
   sandy token set NAME                Store the value of another keychain: secret
   sandy restore RUN-ID                Undo an rw session: restore the backup from its start
+  sandy test                          Run the security checks in real sandboxes (ro and rw)
+                                      with a test workspace. Your files and token are not used.
+  sandy doctor [--clean]              Check the setup. --clean removes the sandboxes and
+                                      volumes of sessions that do not run any more.
   sandy --version                     Print the version
   sandy --help                        Print this help
 `;
@@ -141,7 +147,49 @@ export async function main(
   if (first === "approve") return approveCommand(rest, io, ctx);
   if (first === "token") return tokenCommand(rest, io, ctx);
   if (first === "restore") return restoreCommand(rest, io, ctx);
+  if (first === "test") return testCommand(rest, io, ctx);
+  if (first === "doctor") return doctorCommand(rest, io, ctx);
   return session(argv, io, ctx);
+}
+
+/** sandy test: the security checks in real sandboxes. */
+async function testCommand(args: readonly string[], io: Io, ctx: Context): Promise<number> {
+  if (args.length > 0) {
+    io.err(`sandy test: unexpected argument: ${args[0]}\n`);
+    return 2;
+  }
+  try {
+    return await selfTest({
+      global: await loadGlobal(sandyPaths(ctx.env, ctx.home)),
+      log: (line) => io.err(`${line}\n`),
+      out: io.out,
+    });
+  } catch (error) {
+    io.err(`sandy test: ${message(error)}\n`);
+    return 1;
+  }
+}
+
+/** sandy doctor [--clean]: check the setup. */
+async function doctorCommand(args: readonly string[], io: Io, ctx: Context): Promise<number> {
+  const clean = args[0] === "--clean";
+  if (args.length > (clean ? 1 : 0)) {
+    io.err(`sandy doctor: unexpected argument: ${args[clean ? 1 : 0]}\n`);
+    return 2;
+  }
+  try {
+    return await doctor({
+      paths: sandyPaths(ctx.env, ctx.home),
+      cwd: ctx.cwd,
+      home: ctx.home,
+      clean,
+      secrets: ctx.secrets ?? processSecretContext(),
+      out: io.out,
+    });
+  } catch (error) {
+    io.err(`sandy doctor: ${message(error)}\n`);
+    return 1;
+  }
 }
 
 export interface SessionArgs {

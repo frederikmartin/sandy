@@ -73,6 +73,23 @@ describe("cli", () => {
     expect(await main(["build", "--nope"], io)).toBe(2);
     expect(io.stderr).toContain("sandy build:");
   });
+
+  test("test and doctor with a wrong argument fail with code 2", async () => {
+    const io = capture();
+    expect(await main(["test", "--nope"], io)).toBe(2);
+    expect(await main(["doctor", "--nope"], io)).toBe(2);
+    expect(await main(["doctor", "--clean", "x"], io)).toBe(2);
+    expect(io.stderr).toContain("sandy test: unexpected argument: --nope");
+    expect(io.stderr).toContain("sandy doctor: unexpected argument: --nope");
+    expect(io.stderr).toContain("sandy doctor: unexpected argument: x");
+  });
+
+  test("--help lists test and doctor", async () => {
+    const io = capture();
+    await main(["--help"], io);
+    expect(io.stdout).toContain("sandy test ");
+    expect(io.stdout).toContain("sandy doctor [--clean]");
+  });
 });
 
 describe("parseSessionArgs", () => {

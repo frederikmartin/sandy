@@ -12,7 +12,7 @@ export interface Lock {
   release(): Promise<void>;
 }
 
-interface LockContent {
+export interface LockContent {
   pid: number;
   startedAt: string;
   run: string;
@@ -35,6 +35,12 @@ async function readLock(path: string): Promise<LockContent | undefined> {
   } catch {
     return undefined;
   }
+}
+
+/** The owner of a lock file, if its process runs. */
+export async function liveOwner(path: string): Promise<LockContent | undefined> {
+  const owner = await readLock(path);
+  return owner && processRuns(owner.pid) ? owner : undefined;
 }
 
 /** Create the lock file, or throw a LockError if another live process holds it. */

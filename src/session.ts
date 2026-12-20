@@ -385,6 +385,14 @@ export interface RunOptions {
   scanBefore?: ScanResult;
   /** Scan the workspace again after the session (rw mode), for the report */
   rescan?: () => Promise<ScanResult>;
+  /** Text for the standard input of the command. Without it, the command gets the terminal. */
+  input?: string;
+  /** If given, the standard output of the command goes here, not to the terminal. */
+  capture?: { stdout: string };
+  /** Called when the sandbox runs, before the command starts */
+  onStarted?: () => void;
+  /** Print and save the session report (default: true) */
+  report?: boolean;
 }
 
 /**
@@ -448,8 +456,20 @@ async function chownVolumes(plan: SessionPlan): Promise<void> {
   );
 }
 
+/** True if msb lists a sandbox with this name (also if the list fails: assume the worst). */
+async function sandboxExists(name: string): Promise<boolean> {
+  const list = await msbRun(["ls", "--format", "json"], { capture: true });
+  if (list.code !== 0) return true;
+  try {
+    const entries: unknown = JSON.parse(list.stdout);
+    return Array.isArray(entries) && entries.some((e) => (e as { name?: unknown }).name === name);
+  } catch {
+    return true;
+  }
+}
+
 /** Check that the snapshot exists and that its integrity is correct. */
-async function checkSnapshot(snapshot: SnapshotRef): Promise<void> {
+export async function checkSnapshot(snapshot: SnapshotRef): Promise<void> {
   const verify = await msbRun(
     ["snap", "verify", snapshot.group, "--checkpoint", snapshot.checkpoint],
     {
@@ -457,6 +477,13 @@ async function checkSnapshot(snapshot: SnapshotRef): Promise<void> {
     },
   );
   if (verify.code === 0) return;
+  // A broken msb (for example a version manager shim without a version) is not a missing snapshot.
+  const version = await msbRun(["--version"], { capture: true });
+  if (version.code !== 0) {
+    throw new Error(
+      `\`${msbCommand()} --version\` failed: ${(version.stderr || version.stdout).trim().split("\n")[0]}. Set SANDY_MSB to the path of msb, or run \`sandy doctor\`.`,
+    );
+  }
   const head = await msbRun(["snap", "head", snapshot.group], { capture: true });
   if (head.code !== 0)
     throw new Error(`the base snapshot ${snapshot.group} does not exist. Run \`sandy build\`.`);
@@ -490,6 +517,7 @@ export async function runSession(plan: SessionPlan, options: RunOptions): Promis
   });
 
   let changed: string[] | undefined;
+  let watchRemoval: Promise<unknown> | undefined;
   let stopWatch = () => {};
   let volumesStarted = false;
   let backup: BackupRecord | undefined;
@@ -534,7 +562,7 @@ export async function runSession(plan: SessionPlan, options: RunOptions): Promis
       options.log(
         `sandy: STOP: ${names} changed on the host during the session. The mask in the VM can be gone, so sandy stops the sandbox now.`,
       );
-      void msbRun(plan.rmArgs, { capture: true });
+      watchRemoval = msbRun(plan.rmArgs, { capture: true });
       if (exec && exec.exitCode === null) exec.kill("SIGTERM");
     });
 
@@ -554,13 +582,17 @@ export async function runSession(plan: SessionPlan, options: RunOptions): Promis
     if (changed) return EXIT_HOST_CHANGE;
     if (signal) return 128 + SIGNALS[signal];
     await chownVolumes(plan);
+    options.onStarted?.();
 
     exec = Bun.spawn([msbCommand(), ...execArgs(plan, options.tty)], {
-      stdin: "inherit",
-      stdout: "inherit",
+      stdin: options.input === undefined ? "inherit" : new Blob([options.input]),
+      stdout: options.capture ? "pipe" : "inherit",
       stderr: "inherit",
     });
+    const output =
+      exec.stdout instanceof ReadableStream ? new Response(exec.stdout).text() : undefined;
     const code = await exec.exited;
+    if (options.capture && output) options.capture.stdout = await output;
     if (changed) return EXIT_HOST_CHANGE;
     return signal ? 128 + SIGNALS[signal] : code;
   } finally {
@@ -568,10 +600,13 @@ export async function runSession(plan: SessionPlan, options: RunOptions): Promis
     if (killTimer) clearTimeout(killTimer);
     // Remove the sandbox after every start, also after an error or a signal.
     if (createStarted) {
-      await saveSandboxLog(plan).catch(() => {});
+      // After a host-side change, the watch removes the sandbox (and its log) at once.
+      if (watchRemoval) await watchRemoval.catch(() => {});
+      else await saveSandboxLog(plan).catch(() => {});
       const removed = await msbRun(plan.rmArgs, { capture: true });
+      const gone = removed.code === 0 || !(await sandboxExists(plan.project.sandboxName));
       options.log(
-        removed.code === 0
+        gone
           ? `sandy: sandbox ${plan.project.sandboxName} removed`
           : `sandy: check \`msb ls\`: removing ${plan.project.sandboxName} returned exit code ${removed.code}`,
       );
@@ -583,7 +618,7 @@ export async function runSession(plan: SessionPlan, options: RunOptions): Promis
         if (r.code !== 0) options.log(`sandy: check \`msb volume ls\`: removing ${v.name} failed`);
       }
     }
-    if (createStarted && pre) {
+    if (createStarted && pre && options.report !== false) {
       try {
         const text = await buildReport({
           runId: plan.runId,
