@@ -1,7 +1,10 @@
 // Run the microsandbox CLI (`msb`).
 
 export interface MsbOptions {
-  /** Text for the standard input of msb. Without it, msb gets the terminal. */
+  /**
+   * Text for the standard input of msb. Without it, msb gets the standard input of sandy, or
+   * nothing if the output is captured: a helper call must not read the input of the session.
+   */
   input?: string;
   /** Capture stdout and stderr. Without it, msb writes to the terminal. */
   capture?: boolean;
@@ -40,7 +43,7 @@ export async function msbRun(
 ): Promise<MsbResult> {
   const capture = options.capture ?? false;
   const proc = Bun.spawn([msbCommand(options.env), ...args], {
-    stdin: options.input === undefined ? "inherit" : new Blob([options.input]),
+    stdin: options.input !== undefined ? new Blob([options.input]) : capture ? "ignore" : "inherit",
     stdout: capture ? "pipe" : "inherit",
     stderr: capture ? "pipe" : "inherit",
     env: options.env ?? process.env,

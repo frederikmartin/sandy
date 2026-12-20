@@ -22,7 +22,7 @@ describe("acquireLock", () => {
     expect(content).toMatchObject({ pid: process.pid, run: "run-1" });
     expect((await stat(path)).mode & 0o777).toBe(0o600);
     await lock.release();
-    expect(stat(path)).rejects.toThrow();
+    await await expect(stat(path)).rejects.toThrow();
   });
 
   test("a second session for the same project fails", async () => {

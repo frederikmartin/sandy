@@ -10,7 +10,9 @@ import { applyProject, type Mode } from "./config.ts";
 import { loadGlobal, loadProjectConfig, loadSession } from "./load.ts";
 import { sandyPaths } from "./paths.ts";
 import { resolveProject } from "./project.ts";
+import { scanSecrets } from "./scan.ts";
 import {
+  ensureEmptyFile,
   planSession,
   renderCommands,
   renderSandboxfile,
@@ -128,7 +130,8 @@ function dryRunText(plan: SessionPlan, tty: boolean): string {
     `# Project:  ${plan.project.root} (${plan.project.id})`,
     `# Mode:     ${plan.config.workspace.mode}`,
     `# Snapshot: ${plan.snapshot.group} (checkpoint ${plan.snapshot.checkpoint})`,
-    "# Masks:    none",
+    `# Masks:    ${plan.masks.length === 0 ? "none" : plan.masks.length}`,
+    ...plan.masks.map((m) => `#   ${m.kind === "dir" ? `${m.rel}/` : m.rel}  (${m.reason})`),
     `# Network:  allow ${plan.config.network.allow.join(", ") || "nothing"}`,
     `# Run dir:  ${plan.runDir}`,
     "",
@@ -155,10 +158,14 @@ async function session(args: readonly string[], io: Io, ctx: Context): Promise<n
       home: ctx.home,
       flags: { ...(parsed.mode ? { mode: parsed.mode } : {}), allow: parsed.allow },
     });
+    const scan = await scanSecrets(loaded.project.root, loaded.config);
+    for (const warning of scan.warnings) io.err(`sandy: warning: ${warning}\n`);
     const plan = await planSession(loaded, {
       stateDir: paths.state,
       cwd: ctx.cwd,
       command: parsed.command,
+      masks: scan.masks,
+      emptyFile: await ensureEmptyFile(paths.share),
     });
     if (parsed.dryRun) {
       await writeRunFiles(plan, ctx.tty);

@@ -1,5 +1,5 @@
 // One session: plan it, write the run files, start the sandbox, run the command, remove it.
-import { mkdir, realpath, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import managedConfig from "../base/managed-config.jsonc" with { type: "text" };
 import { BUILD_ROOT_DISK, EMBEDDED_BASE, type SnapshotRef, snapshotRef } from "./base.ts";
@@ -9,6 +9,8 @@ import { acquireLock } from "./lock.ts";
 import { formatMsb, msb, msbCommand, msbRun } from "./msb.ts";
 import { networkRules } from "./network.ts";
 import type { Project } from "./project.ts";
+import type { Mask } from "./scan.ts";
+import { recordInodes, watchInodes, watchPaths } from "./watch.ts";
 
 export const GUEST_PLAN_DIR = "/home/node/.opencode/plan";
 export const GUEST_MANAGED_CONFIG = "/etc/opencode/opencode.jsonc";
@@ -49,6 +51,9 @@ export interface SessionPlan {
   planDir: string;
   workdir: string;
   snapshot: SnapshotRef;
+  masks: Mask[];
+  /** Paths whose inode must not change during the session: the masks and their parents */
+  watchPaths: string[];
   mounts: Mount[];
   env: Record<string, string>;
   netRules: string[];
@@ -63,6 +68,39 @@ export interface PlanOptions {
   cwd: string;
   command?: readonly string[];
   now?: Date;
+  /** Secret masks from the workspace scan */
+  masks?: readonly Mask[];
+  /** The empty read-only host file that covers each masked file */
+  emptyFile?: string;
+}
+
+/** Size of the empty tmpfs over a masked directory */
+const DIR_MASK_SIZE = "1M";
+
+/** The mounts that hide the secret files and directories. */
+export function maskMounts(masks: readonly Mask[], emptyFile: string): Mount[] {
+  return masks.map((m) =>
+    m.kind === "dir"
+      ? { type: "tmpfs", target: m.path, size: DIR_MASK_SIZE, readonly: true }
+      : { type: "bind", source: emptyFile, target: m.path, readonly: true, nodev: true },
+  );
+}
+
+/**
+ * Create the empty file for the file masks, or repair it. Its content is what the agent sees
+ * instead of a secret, so it must be an empty, read-only, regular file.
+ */
+export async function ensureEmptyFile(shareDir: string): Promise<string> {
+  const path = join(shareDir, "empty");
+  await mkdir(shareDir, { recursive: true, mode: 0o700 });
+  const info = await lstat(path).catch(() => undefined);
+  const valid = info?.isFile() === true && info.size === 0;
+  if (!valid) {
+    await rm(path, { recursive: true, force: true });
+    await writeFile(path, "", { mode: 0o444 });
+  }
+  await chmod(path, 0o444);
+  return path;
 }
 
 const pad = (n: number) => String(n).padStart(2, "0");
@@ -73,6 +111,12 @@ export function runIdFor(sandboxName: string, now: Date): string {
   const time = `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
   return `${sandboxName}-${date}-${time}`;
 }
+
+const exists = (path: string): Promise<boolean> =>
+  lstat(path).then(
+    () => true,
+    () => false,
+  );
 
 /** The root disk flag: none for the build size, the size for a larger disk, an error for a smaller one. */
 export function rootDiskArgs(rootDisk: string): string[] {
@@ -97,7 +141,11 @@ export async function planSession(
   if (rel.startsWith("..") || rel.startsWith("/")) {
     throw new ConfigError(`the start directory ${workdir} is not in the project ${project.root}`);
   }
-  const runId = runIdFor(project.sandboxName, options.now ?? new Date());
+  // Each run has its own directory. Two runs in the same second get a number.
+  const baseId = runIdFor(project.sandboxName, options.now ?? new Date());
+  let runId = baseId;
+  for (let n = 2; await exists(join(options.stateDir, "runs", runId)); n++)
+    runId = `${baseId}-${n}`;
   const runDir = join(options.stateDir, "runs", runId);
   const managedConfigPath = join(runDir, "managed-config.jsonc");
   const planDir = join(config.plans.hostDir, project.id);
@@ -110,8 +158,12 @@ export async function planSession(
     config.workspace.mode === "ro"
       ? { type: "bind", source: project.root, target: project.root, readonly: true }
       : { type: "bind", source: project.root, target: project.root, hostPermissions: "mirror" };
+  const masks = [...(options.masks ?? [])];
+  if (masks.length > 0 && !options.emptyFile)
+    throw new Error("planSession: masks need the empty file");
   const mounts: Mount[] = [
     workspace,
+    ...maskMounts(masks, options.emptyFile ?? ""),
     // Plan files: a host directory outside the workspace, writable in both modes.
     {
       type: "bind",
@@ -163,6 +215,11 @@ export async function planSession(
     planDir,
     workdir,
     snapshot,
+    masks,
+    watchPaths: watchPaths(
+      project.root,
+      masks.map((m) => m.path),
+    ),
     mounts,
     env: { ...BASE_ENV, ...config.env },
     netRules,
@@ -242,10 +299,15 @@ export async function writeRunFiles(plan: SessionPlan, tty: boolean): Promise<vo
   await writeFile(plan.commandsPath, renderCommands(plan, tty), { mode: 0o700 });
 }
 
-export function startLine(plan: SessionPlan, masks: number): string {
+export function startLine(plan: SessionPlan): string {
   const allow = plan.config.network.allow.join(", ") || "nothing";
-  return `sandy: ${plan.config.workspace.mode} session in ${plan.project.root} (${plan.project.sandboxName}), ${masks} masks, network: ${allow}`;
+  return `sandy: ${plan.config.workspace.mode} session in ${plan.project.root} (${plan.project.sandboxName}), ${plan.masks.length} masks, network: ${allow}`;
 }
+
+/** Exit code when sandy stopped the sandbox because a masked path changed on the host */
+export const EXIT_HOST_CHANGE = 3;
+/** How often the inode check runs */
+const WATCH_INTERVAL_MS = 250;
 
 const SIGNALS = { SIGHUP: 1, SIGINT: 2, SIGTERM: 15 } as const;
 type SignalName = keyof typeof SIGNALS;
@@ -296,14 +358,34 @@ export async function runSession(plan: SessionPlan, options: RunOptions): Promis
     return [name as SignalName, handler] as const;
   });
 
+  let changed: string[] | undefined;
+  let stopWatch = () => {};
+
   try {
     await writeRunFiles(plan, options.tty);
     await checkSnapshot(plan.snapshot);
     if (signal) return 128 + SIGNALS[signal];
 
-    options.log(startLine(plan, 0));
+    // Record the inodes before the start, and stop the sandbox at once at the first change.
+    stopWatch = watchInodes(await recordInodes(plan.watchPaths), WATCH_INTERVAL_MS, (paths) => {
+      changed = paths;
+      const names = paths.map((p) => relative(plan.project.root, p)).join(", ");
+      options.log(
+        `sandy: STOP: ${names} changed on the host during the session. The mask in the VM can be gone, so sandy stops the sandbox now.`,
+      );
+      void msbRun(plan.rmArgs, { capture: true });
+      if (exec && exec.exitCode === null) exec.kill("SIGTERM");
+    });
+
+    options.log(startLine(plan));
     createStarted = true;
-    await msb(plan.createArgs, { capture: true });
+    try {
+      await msb(plan.createArgs, { capture: true });
+    } catch (error) {
+      if (changed) return EXIT_HOST_CHANGE;
+      throw error;
+    }
+    if (changed) return EXIT_HOST_CHANGE;
     if (signal) return 128 + SIGNALS[signal];
 
     exec = Bun.spawn([msbCommand(), ...execArgs(plan, options.tty)], {
@@ -312,8 +394,10 @@ export async function runSession(plan: SessionPlan, options: RunOptions): Promis
       stderr: "inherit",
     });
     const code = await exec.exited;
+    if (changed) return EXIT_HOST_CHANGE;
     return signal ? 128 + SIGNALS[signal] : code;
   } finally {
+    stopWatch();
     if (killTimer) clearTimeout(killTimer);
     // Remove the sandbox after every start, also after an error or a signal.
     if (createStarted) {

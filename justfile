@@ -33,7 +33,11 @@ shellcheck:
 
 # Run the unit tests
 test *args:
-    bun test {{ args }}
+    bun test tests/unit {{ args }}
+
+# Run the integration tests with a real microsandbox (needs the base snapshot: sandy build)
+test-integration *args: build
+    SANDY_MSB="$(mise which msb)" bun test tests/integration --timeout 300000 {{ args }}
 
 # Build one binary at dist/sandy
 build:
