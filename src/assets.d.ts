@@ -7,6 +7,10 @@ declare module "*.conf" {
   const text: string;
   export default text;
 }
+declare module "*.jsonc" {
+  const text: string;
+  export default text;
+}
 declare module "*.asc" {
   const text: string;
   export default text;

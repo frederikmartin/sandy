@@ -1,0 +1,38 @@
+// Default config of sandy. sandy embeds this file.
+// The global config ~/.config/sandy/config.jsonc changes single values. It has the same
+// structure, and every key in it is optional.
+{
+  "resources": { "cpus": 4, "memory": "8G", "rootDisk": "16G", "maxDuration": "12h" },
+  "workspace": {
+    // "ro" or "rw". The flags --ro and --rw win.
+    "mode": "ro",
+    // Folders that the secret scan does not enter.
+    "skipScan": ["node_modules", ".venv", "dist", "build", "target"],
+    // rw mode: folders that exist only in the VM, on an empty disk volume of this size.
+    "vmOnlyDirs": ["node_modules", ".venv", "target"],
+    "vmOnlySize": "8G"
+  },
+  "network": {
+    // Patterns such as "foo.com", "*.foo.com", "foo.com:8443", "http://foo.com".
+    // api.anthropic.com is enough for a full session: Claude API and web search.
+    "allow": ["api.anthropic.com"],
+    "deny": [],
+    // Named sets of domains (npm, pypi, ...). Default: none.
+    "presets": []
+  },
+  "secrets": {
+    // The VM gets only a placeholder. The host adds the real value to requests
+    // to the listed hosts, in the listed headers.
+    "CLAUDE_CODE_OAUTH_TOKEN": {
+      "source": "keychain:sandy/CLAUDE_CODE_OAUTH_TOKEN",
+      "hosts": ["api.anthropic.com"],
+      "headers": ["authorization"]
+    }
+  },
+  "env": {
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "DISABLE_AUTOUPDATER": "1"
+  },
+  // Plan files of each project go to <hostDir>/<project-id> on the host.
+  "plans": { "hostDir": "~/.opencode/plan" }
+}

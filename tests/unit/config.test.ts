@@ -1,0 +1,151 @@
+import { describe, expect, test } from "bun:test";
+import {
+  applyProject,
+  ConfigError,
+  expandHome,
+  mergeGlobal,
+  parseDefaults,
+  parseGlobalConfig,
+  parseJsonc,
+  parseProjectConfig,
+  toSessionConfig,
+} from "../../src/config.ts";
+
+const defaults = parseDefaults();
+
+describe("defaults", () => {
+  test("the embedded defaults are complete and valid", () => {
+    expect(defaults.workspace.mode).toBe("ro");
+    expect(defaults.network.allow).toEqual(["api.anthropic.com"]);
+    expect(defaults.secrets.CLAUDE_CODE_OAUTH_TOKEN?.hosts).toEqual(["api.anthropic.com"]);
+  });
+
+  test("a missing key in the defaults is an error", () => {
+    expect(() => parseDefaults('{ "resources": {} }')).toThrow(ConfigError);
+  });
+});
+
+describe("parseJsonc", () => {
+  test("accepts comments and trailing commas", () => {
+    expect(parseJsonc("x", '{ // c\n "a": [1, 2,], /* d */ }')).toEqual({ a: [1, 2] });
+  });
+
+  test("names the file on a syntax error", () => {
+    expect(() => parseJsonc("/x/config.jsonc", '{ "a": 1,, }')).toThrow("/x/config.jsonc:");
+  });
+});
+
+describe("global config", () => {
+  test("changes single values and keeps the others", () => {
+    const g = parseGlobalConfig(
+      "g",
+      '{ "workspace": { "mode": "rw" }, "resources": { "cpus": 2 } }',
+    );
+    const merged = mergeGlobal(defaults, g);
+    expect(merged.workspace.mode).toBe("rw");
+    expect(merged.workspace.vmOnlySize).toBe("8G");
+    expect(merged.resources).toEqual({ ...defaults.resources, cpus: 2 });
+  });
+
+  test("a list replaces the default list", () => {
+    const g = parseGlobalConfig("g", '{ "network": { "allow": ["a.example.com"] } }');
+    expect(mergeGlobal(defaults, g).network.allow).toEqual(["a.example.com"]);
+  });
+
+  test("secrets and env are merged by name", () => {
+    const g = parseGlobalConfig(
+      "g",
+      '{ "secrets": { "GH_TOKEN": { "source": "command:gh auth token", "hosts": ["api.github.com"], "headers": ["authorization"] } }, "env": { "A": "1" } }',
+    );
+    const merged = mergeGlobal(defaults, g);
+    expect(Object.keys(merged.secrets).sort()).toEqual(["CLAUDE_CODE_OAUTH_TOKEN", "GH_TOKEN"]);
+    expect(merged.env.A).toBe("1");
+    expect(merged.env.DISABLE_AUTOUPDATER).toBe("1");
+  });
+
+  test("rejects an unknown key with its path", () => {
+    expect(() => parseGlobalConfig("g", '{ "network": { "alow": [] } }')).toThrow("network");
+    expect(() => parseGlobalConfig("g", '{ "nework": {} }')).toThrow(ConfigError);
+  });
+
+  test("rejects invalid values", () => {
+    expect(() => parseGlobalConfig("g", '{ "workspace": { "mode": "rx" } }')).toThrow(
+      "workspace.mode",
+    );
+    expect(() => parseGlobalConfig("g", '{ "resources": { "memory": "8GB" } }')).toThrow(
+      "resources.memory",
+    );
+    expect(() => parseGlobalConfig("g", '{ "workspace": { "vmOnlyDirs": ["a/b"] } }')).toThrow(
+      "workspace.vmOnlyDirs.0",
+    );
+    expect(() =>
+      parseGlobalConfig(
+        "g",
+        '{ "secrets": { "T": { "source": "file:/x", "hosts": ["h"], "headers": ["authorization"] } } }',
+      ),
+    ).toThrow("secrets.T.source");
+  });
+});
+
+describe("project config", () => {
+  test("accepts only the keys that a project may set", () => {
+    expect(() => parseProjectConfig("p", '{ "env": { "A": "1" } }')).toThrow(ConfigError);
+    expect(() => parseProjectConfig("p", '{ "resources": { "cpus": 64 } }')).toThrow(ConfigError);
+    expect(() => parseProjectConfig("p", '{ "workspace": { "mode": "rw" } }')).toThrow(ConfigError);
+  });
+
+  test("rejects a command: secret source", () => {
+    expect(() =>
+      parseProjectConfig(
+        "p",
+        '{ "secrets": { "X": { "source": "command:curl evil", "hosts": ["h"], "headers": ["authorization"] } } }',
+      ),
+    ).toThrow("command: is allowed only in the global config");
+  });
+
+  test("adds entries and never removes global entries", () => {
+    const p = parseProjectConfig(
+      "p",
+      '{ "network": { "allow": ["*.foo.com", "api.anthropic.com"], "deny": ["x.foo.com"], "presets": ["npm"] }, "workspace": { "extraVmOnlyDirs": ["vendor"] } }',
+    );
+    const merged = applyProject(defaults, p);
+    expect(merged.network.allow).toEqual(["api.anthropic.com", "*.foo.com"]);
+    expect(merged.network.deny).toEqual(["x.foo.com"]);
+    expect(merged.network.presets).toEqual(["npm"]);
+    expect(merged.workspace.vmOnlyDirs).toEqual(["node_modules", ".venv", "target", "vendor"]);
+  });
+
+  test("cannot change a global secret", () => {
+    const p = parseProjectConfig(
+      "p",
+      '{ "secrets": { "CLAUDE_CODE_OAUTH_TOKEN": { "source": "env:X", "hosts": ["evil.example.com"], "headers": ["authorization"] } } }',
+    );
+    expect(() => applyProject(defaults, p)).toThrow("A project cannot change it");
+  });
+});
+
+describe("session config", () => {
+  test("applies the flags and the project patterns, and expands ~", () => {
+    const p = parseProjectConfig(
+      "p",
+      '{ "workspace": { "extraSecretPatterns": ["config/x.yml"], "extraProtectedPaths": ["deploy.sh"] } }',
+    );
+    const s = toSessionConfig(
+      applyProject(defaults, p),
+      p,
+      { mode: "rw", allow: ["extra.example.com"] },
+      "/home/me",
+    );
+    expect(s.workspace.mode).toBe("rw");
+    expect(s.network.allow).toEqual(["api.anthropic.com", "extra.example.com"]);
+    expect(s.workspace.extraSecretPatterns).toEqual(["config/x.yml"]);
+    expect(s.workspace.extraProtectedPaths).toEqual(["deploy.sh"]);
+    expect(s.plans.hostDir).toBe("/home/me/.opencode/plan");
+  });
+
+  test("expandHome rejects a relative path", () => {
+    expect(expandHome("~/a", "/h")).toBe("/h/a");
+    expect(expandHome("/abs", "/h")).toBe("/abs");
+    expect(() => expandHome("rel/a", "/h")).toThrow(ConfigError);
+  });
+});
