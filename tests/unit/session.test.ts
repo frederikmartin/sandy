@@ -12,7 +12,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ConfigError } from "../../src/config.ts";
+import { ConfigError, parseJsonc } from "../../src/config.ts";
 import { loadSession } from "../../src/load.ts";
 import { sandyPaths } from "../../src/paths.ts";
 import {
@@ -349,6 +349,36 @@ describe("instruction files", () => {
     expect(p.instructions).toEqual([]);
     expect(p.warnings).toEqual([]);
     expect(startLine(p)).not.toContain("instruction");
+  });
+});
+
+describe("managed config", () => {
+  const embedded = () =>
+    readFile(join(import.meta.dir, "..", "..", "base", "managed-config.jsonc"), "utf8");
+
+  test("without a model, it is the embedded file", async () => {
+    const p = await plan();
+    await writeRunFiles(p, false);
+    expect(await readFile(p.managedConfigPath, "utf8")).toBe(await embedded());
+    expect(startLine(p)).not.toContain("model");
+  });
+
+  test("with a model, it adds the model and keeps all other settings", async () => {
+    const p = await plan({ model: "opus", effort: "high" });
+    await writeRunFiles(p, false);
+    const { model, agents, ...rest } = parseJsonc(
+      "managed",
+      await readFile(p.managedConfigPath, "utf8"),
+    ) as Record<string, unknown>;
+    // The root model of OpenCode drops the effort, so only the agents have it.
+    expect(model).toBe("claude-agent/opus");
+    expect(agents).toEqual({
+      build: { model: "claude-agent/opus#high" },
+      plan: { model: "claude-agent/opus#high" },
+    });
+    expect(rest).toEqual(parseJsonc("embedded", await embedded()) as Record<string, unknown>);
+    expect((await stat(p.managedConfigPath)).mode & 0o777).toBe(0o444);
+    expect(startLine(p)).toContain("model claude-agent/opus#high, 0 masks");
   });
 });
 

@@ -5,6 +5,7 @@ import {
   expandHome,
   instructionFiles,
   mergeGlobal,
+  modelRef,
   parseDefaults,
   parseGlobalConfig,
   parseJsonc,
@@ -166,6 +167,46 @@ describe("session config", () => {
     expect(expandHome("~/a", "/h")).toBe("/h/a");
     expect(expandHome("/abs", "/h")).toBe("/abs");
     expect(() => expandHome("rel/a", "/h")).toThrow(ConfigError);
+  });
+});
+
+describe("model and effort", () => {
+  const session = (global: string, flags = {}) =>
+    toSessionConfig(mergeGlobal(defaults, parseGlobalConfig("g", global)), {}, flags, "/h");
+
+  test("no model by default", () => {
+    expect(toSessionConfig(defaults, {}, {}, "/h")).not.toHaveProperty("model");
+  });
+
+  test("the global config sets them, and each flag replaces its own value", () => {
+    const g = '{ "model": "opus", "effort": "high" }';
+    expect(session(g).model).toEqual({ id: "opus", effort: "high" });
+    expect(session(g, { model: "sonnet" }).model).toEqual({ id: "sonnet", effort: "high" });
+    expect(session(g, { effort: "max" }).model).toEqual({ id: "opus", effort: "max" });
+    expect(session('{ "model": "opus" }').model).toEqual({ id: "opus" });
+  });
+
+  test("an effort without a model is an error", () => {
+    expect(() => session('{ "effort": "high" }')).toThrow("effort high needs a model");
+    expect(session('{ "effort": "high" }', { model: "opus" }).model).toEqual({
+      id: "opus",
+      effort: "high",
+    });
+  });
+
+  test("modelRef gives the reference of OpenCode", () => {
+    expect(modelRef({ id: "opus" })).toBe("claude-agent/opus");
+    expect(modelRef({ id: "claude-fable-5-2[1m]", effort: "max" })).toBe(
+      "claude-agent/claude-fable-5-2[1m]#max",
+    );
+  });
+
+  test("rejects a provider, an effort in the model, an unknown effort and a project value", () => {
+    expect(() => parseGlobalConfig("g", '{ "model": "claude-agent/opus" }')).toThrow("model");
+    expect(() => parseGlobalConfig("g", '{ "model": "opus#high" }')).toThrow("model");
+    expect(() => parseGlobalConfig("g", '{ "effort": "ultra" }')).toThrow("effort");
+    expect(() => parseProjectConfig("p", '{ "model": "opus" }')).toThrow(ConfigError);
+    expect(() => parseProjectConfig("p", '{ "effort": "max" }')).toThrow(ConfigError);
   });
 });
 

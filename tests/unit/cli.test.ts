@@ -120,6 +120,18 @@ describe("parseSessionArgs", () => {
   test("rejects --ro together with --rw", () => {
     expect(() => parseSessionArgs(["--ro", "--rw"])).toThrow("either --ro or --rw");
   });
+
+  test("reads and checks --model and --effort", () => {
+    expect(parseSessionArgs(["--model", "opus", "--effort=max"])).toMatchObject({
+      model: "opus",
+      effort: "max",
+    });
+    expect(() => parseSessionArgs(["--model", "claude-agent/opus"])).toThrow(
+      "--model claude-agent/opus: expected a claude-agent model",
+    );
+    expect(() => parseSessionArgs(["--model="])).toThrow("--model");
+    expect(() => parseSessionArgs(["--effort", "ultra"])).toThrow("--effort ultra:");
+  });
 });
 
 describe("sandy --dry-run", () => {
@@ -171,6 +183,32 @@ describe("sandy --dry-run", () => {
     const plans = join(base, "home", ".opencode", "plan");
     const [planDir] = await readdir(plans);
     expect((await stat(join(plans, planDir ?? ""))).mode & 0o777).toBe(0o700);
+  });
+
+  test("shows the model of the global config and of the flags", async () => {
+    const none = capture();
+    expect(await main(["--dry-run"], none, ctx)).toBe(0);
+    expect(none.stdout).toContain("# Model:    the default of OpenCode\n");
+
+    await mkdir(join(base, "home", ".config", "sandy"), { recursive: true });
+    await writeFile(
+      join(base, "home", ".config", "sandy", "config.jsonc"),
+      '{ "model": "opus", "effort": "high" }',
+    );
+    const global = capture();
+    expect(await main(["--dry-run"], global, ctx)).toBe(0);
+    expect(global.stdout).toContain("# Model:    claude-agent/opus#high\n");
+
+    const flags = capture();
+    expect(await main(["--dry-run", "--model", "sonnet", "--effort", "low"], flags, ctx)).toBe(0);
+    expect(flags.stdout).toContain("# Model:    claude-agent/sonnet#low\n");
+  });
+
+  test("a wrong effort fails with code 2, an effort without a model with code 1", async () => {
+    expect(await main(["--dry-run", "--effort", "ultra"], capture(), ctx)).toBe(2);
+    const io = capture();
+    expect(await main(["--dry-run", "--effort", "max"], io, ctx)).toBe(1);
+    expect(io.stderr).toContain("effort max needs a model");
   });
 
   test("an unapproved project config stops the session", async () => {

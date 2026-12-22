@@ -169,6 +169,7 @@ curl -fsSL https://install.microsandbox.dev | sh -s -- --version 0.8.5
 | `sandy` | Start OpenCode (`opencode --standalone`) in a read-only session in this project. |
 | `sandy --rw` | Start a read-write session. |
 | `sandy --allow PATTERN` | Allow one more network destination, for this session only. You can use it more than one time. |
+| `sandy --model MODEL --effort EFFORT` | Set the default model and effort for this session only (see [Model and effort](#model-and-effort)). |
 | `sandy -- COMMAND...` | Run another command in the VM, for example `sandy -- zsh` or `sandy --rw -- bun test`. |
 | `sandy --dry-run` | Write the run files and print them. Start nothing. |
 | `sandy build [--force] [--dry-run]` | Build the base snapshot. `--force` builds it again. |
@@ -271,6 +272,29 @@ sandy mounts a managed OpenCode config at `/etc/opencode/opencode.jsonc` (from `
 - The agent cannot edit OpenCode config files and `.sandy.jsonc`. The plan directory is the exception.
 
 The OpenCode config files in the project (`opencode.json`, `.opencode/`, `AGENTS.md`) are visible, and OpenCode in the VM loads them.
+
+### Model and effort
+
+Set the default model and effort in the global config:
+
+```jsonc
+// ~/.config/sandy/config.jsonc
+{ "model": "opus", "effort": "high" }
+```
+
+The flags `--model` and `--effort` replace these values for one session, for example `sandy --model sonnet --effort max`. Each flag replaces only its own value.
+
+- `model` is a model of the `claude-agent` provider, without the provider name: `opus`, `sonnet`, `fable`, `haiku` or a longer name from `/models`.
+- `effort` is `low`, `medium`, `high`, `xhigh` or `max`. It needs a model. Some older models do not have all levels.
+- Without `model`, OpenCode selects the model.
+- The values apply to the `build` agent and the `plan` agent. A subagent without its own model uses the model and the effort of its parent. Another primary agent without its own model, for example from the project, gets the model, but not the effort.
+- The values are only the start values. You can select another model in the session with `/models`.
+- sandy writes the values into the managed OpenCode config. Thus they win over a model in the OpenCode config of the project.
+- Only the global config and the flags can set the values. A project config cannot.
+
+> **Note:** sandy cannot check if a model exists, because the list comes from Claude Code in the VM. If the model does not exist, OpenCode shows no error and uses another model. The line below the prompt shows the active model and effort.
+
+`sandy --dry-run` and the start line of a session show the model.
 
 ### What a session does not have
 
@@ -482,12 +506,15 @@ sandy merges the config in this order: built-in defaults, global config, approve
   },
   "env": { "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1" },
   "plans": { "hostDir": "~/.opencode/plan" },
-  "instructions": []                                       // your global instruction files, read-only in the VM
+  "instructions": [],                                      // your global instruction files, read-only in the VM
+  "model": "opus",                                         // optional: the default model
+  "effort": "high"                                         // optional: the default effort
 }
 ```
 
 - `resources.rootDisk` cannot be smaller than the disk of the snapshot (16G).
 - `instructions`: see [Global instruction files](#global-instruction-files).
+- `model` and `effort`: see [Model and effort](#model-and-effort). They have no default value.
 - `resources.maxDuration`: microsandbox stops the sandbox after this time.
 - `env`: environment variables in the VM. Do not put secrets here. Use `secrets`.
 
@@ -508,7 +535,7 @@ sandy merges the config in this order: built-in defaults, global config, approve
 
 - `network.deny`, `extraSecretPatterns`, `extraProtectedPaths` and `extraVmOnlyDirs` make the rules stricter. They need no approval.
 - `network.allow`, `network.presets`, `secrets` and `!` patterns make the rules less strict. They need an approval.
-- A project config cannot set the mode, the resources, `env` or `command:` sources.
+- A project config cannot set the mode, the resources, the model, the effort, `env` or `command:` sources.
 
 A cloned repository must not open the network for itself. Thus a session stops if `.sandy.jsonc` has settings without an approval. Run `sandy approve`:
 

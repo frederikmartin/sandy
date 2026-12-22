@@ -83,6 +83,18 @@ const Plans = z.strictObject({ hostDir: text });
 /** Instruction files of the host (Markdown) that the VM gets read-only. */
 const Instructions = z.array(text);
 
+/** The effort levels of Claude Code. OpenCode offers them as variants of a model. */
+export const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+/** A model of the claude-agent provider, such as opus or claude-fable-5-2[1m]. */
+const ModelId = z
+  .string()
+  .regex(
+    /^[A-Za-z0-9][A-Za-z0-9._[\]-]*$/,
+    "expected a claude-agent model such as opus, without the provider and without the effort",
+  );
+const Effort = z.enum(EFFORTS);
+export type Effort = z.infer<typeof Effort>;
+
 /** The complete config. The embedded defaults must match it. */
 const FullConfig = z.strictObject({
   base: Base.optional(),
@@ -95,6 +107,10 @@ const FullConfig = z.strictObject({
   env: z.record(envName, z.string()),
   plans: Plans,
   instructions: Instructions,
+  /** The default model. Without it, OpenCode selects the model. */
+  model: ModelId.optional(),
+  /** The default effort. It needs a model. */
+  effort: Effort.optional(),
 });
 
 /** The global config: the same structure, every key optional. */
@@ -108,6 +124,8 @@ const GlobalConfig = z.strictObject({
   env: z.record(envName, z.string()).optional(),
   plans: Plans.partial().optional(),
   instructions: Instructions.optional(),
+  model: ModelId.optional(),
+  effort: Effort.optional(),
 });
 
 /** The built-in presets (defaults/presets.jsonc). */
@@ -164,7 +182,18 @@ export interface SessionConfig {
   plans: { hostDir: string };
   /** Host instruction files and their read-only place in the home directory of the VM */
   instructions: InstructionFile[];
+  /** The default model and its effort. Without it, OpenCode selects the model. */
+  model?: ModelChoice;
 }
+
+export interface ModelChoice {
+  id: string;
+  effort?: Effort;
+}
+
+/** The model reference of OpenCode, such as claude-agent/opus#high. */
+export const modelRef = (model: ModelChoice): string =>
+  `claude-agent/${model.id}${model.effort ? `#${model.effort}` : ""}`;
 
 /** The home directory of the sandbox user in the VM */
 export const GUEST_HOME = "/home/node";
@@ -288,6 +317,8 @@ export function mergeGlobal(defaults: FullConfigData, global: GlobalConfigData):
     env: { ...defaults.env, ...global.env },
     plans: { ...defaults.plans, ...stripUndefined(global.plans) },
     instructions: global.instructions ?? defaults.instructions,
+    model: global.model ?? defaults.model,
+    effort: global.effort ?? defaults.effort,
   };
 }
 
@@ -334,6 +365,33 @@ export interface SessionFlags {
   mode?: Mode;
   /** --allow: patterns for this session only */
   allow?: readonly string[];
+  /** --model and --effort: each one replaces its value from the global config */
+  model?: string;
+  effort?: Effort;
+}
+
+function parseFlag<T>(schema: z.ZodType<T>, flag: string, value: string): T {
+  const result = schema.safeParse(value);
+  if (!result.success)
+    throw new ConfigError(`${flag} ${value}: ${result.error.issues[0]?.message ?? "wrong value"}`);
+  return result.data;
+}
+
+/** Check the value of --model. */
+export const parseModelFlag = (value: string): string => parseFlag(ModelId, "--model", value);
+
+/** Check the value of --effort. */
+export const parseEffortFlag = (value: string): Effort => parseFlag(Effort, "--effort", value);
+
+/** The model and the effort of the session. The effort is a variant of a model, so it needs one. */
+function modelChoice(id: string | undefined, effort: Effort | undefined): ModelChoice | undefined {
+  if (id === undefined) {
+    if (effort === undefined) return undefined;
+    throw new ConfigError(
+      `effort ${effort} needs a model. Set "model" in the global config, or use --model.`,
+    );
+  }
+  return { id, ...(effort ? { effort } : {}) };
 }
 
 /** Build the session config: expand paths, add the project patterns and the flags. */
@@ -344,6 +402,7 @@ export function toSessionConfig(
   home: string = homedir(),
 ): SessionConfig {
   const ws = config.workspace;
+  const model = modelChoice(flags.model ?? config.model, flags.effort ?? config.effort);
   return {
     base: stripUndefined(config.base),
     resources: { ...config.resources },
@@ -367,5 +426,6 @@ export function toSessionConfig(
     env: { ...config.env },
     plans: { hostDir: expandHome(config.plans.hostDir, home) },
     instructions: instructionFiles(config.instructions, home),
+    ...(model ? { model } : {}),
   };
 }

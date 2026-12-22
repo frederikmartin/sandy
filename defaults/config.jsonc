@@ -39,4 +39,8 @@
   // read-only at the same place in the home directory of the VM, for example
   // ["~/.claude/CLAUDE.md", "~/.config/opencode/AGENTS.md"]. A missing file is skipped.
   "instructions": []
+  // The default model and effort. Without them, OpenCode selects the model. The flags --model
+  // and --effort win.
+  // "model": "opus",
+  // "effort": "high" // low, medium, high, xhigh or max
 }

@@ -8,7 +8,15 @@ import pkg from "../package.json" with { type: "json" };
 import { approvalItems, approvalStatus, approve, readApprovals } from "./approvals.ts";
 import { applyRestore, planRestore, readBackupRecord } from "./backup.ts";
 import { buildBase } from "./base.ts";
-import { applyProject, type Mode } from "./config.ts";
+import {
+  applyProject,
+  EFFORTS,
+  type Effort,
+  type Mode,
+  modelRef,
+  parseEffortFlag,
+  parseModelFlag,
+} from "./config.ts";
 import { doctor } from "./doctor.ts";
 import { loadGlobal, loadProjectConfig, loadSession } from "./load.ts";
 import { sandyPaths } from "./paths.ts";
@@ -36,11 +44,15 @@ import {
 const USAGE = `sandy ${pkg.version}
 
 Usage:
-  sandy [--ro | --rw] [--allow PATTERN]... [--dry-run] [-- COMMAND...]
+  sandy [--ro | --rw] [--allow PATTERN]... [--model MODEL] [--effort EFFORT]
+        [--dry-run] [-- COMMAND...]
                                       Start a session in this project (default: read-only,
                                       command: opencode --standalone). --allow adds a host
-                                      for this session only. --dry-run writes the run files
-                                      and prints them, but starts nothing.
+                                      for this session only. --model (for example opus) and
+                                      --effort (${EFFORTS.join(", ")})
+                                      set the default model for this session. --dry-run
+                                      writes the run files and prints them, but starts
+                                      nothing.
   sandy build [--force] [--dry-run]   Build the base snapshot
   sandy approve                       Review and approve .sandy.jsonc of this project
   sandy token set claude              Store the token of \`claude setup-token\` in the Keychain.
@@ -195,6 +207,8 @@ async function doctorCommand(args: readonly string[], io: Io, ctx: Context): Pro
 export interface SessionArgs {
   mode?: Mode;
   allow: string[];
+  model?: string;
+  effort?: Effort;
   dryRun: boolean;
   command: string[];
 }
@@ -207,6 +221,8 @@ export function parseSessionArgs(args: readonly string[]): SessionArgs {
       ro: { type: "boolean", default: false },
       rw: { type: "boolean", default: false },
       allow: { type: "string", multiple: true, default: [] },
+      model: { type: "string" },
+      effort: { type: "string" },
       "dry-run": { type: "boolean", default: false },
     },
     allowPositionals: true,
@@ -226,6 +242,8 @@ export function parseSessionArgs(args: readonly string[]): SessionArgs {
   return {
     ...(values.ro ? { mode: "ro" as const } : values.rw ? { mode: "rw" as const } : {}),
     allow: values.allow,
+    ...(values.model !== undefined ? { model: parseModelFlag(values.model) } : {}),
+    ...(values.effort !== undefined ? { effort: parseEffortFlag(values.effort) } : {}),
     dryRun: values["dry-run"],
     command: positionals,
   };
@@ -237,6 +255,7 @@ function dryRunText(plan: SessionPlan, tty: boolean): string {
     `# Project:  ${plan.project.root} (${plan.project.id})`,
     `# Mode:     ${plan.config.workspace.mode}`,
     `# Snapshot: ${plan.snapshot.group} (checkpoint ${plan.snapshot.checkpoint})`,
+    `# Model:    ${plan.config.model ? modelRef(plan.config.model) : "the default of OpenCode"}`,
     `# Masks:    ${plan.masks.length === 0 ? "none" : plan.masks.length}`,
     ...plan.masks.map((m) => `#   ${m.kind === "dir" ? `${m.rel}/` : m.rel}  (${m.reason})`),
     ...(plan.config.workspace.mode === "rw"
@@ -287,7 +306,12 @@ async function session(args: readonly string[], io: Io, ctx: Context): Promise<n
       cwd: ctx.cwd,
       paths,
       home: ctx.home,
-      flags: { ...(parsed.mode ? { mode: parsed.mode } : {}), allow: parsed.allow },
+      flags: {
+        ...(parsed.mode ? { mode: parsed.mode } : {}),
+        allow: parsed.allow,
+        ...(parsed.model ? { model: parsed.model } : {}),
+        ...(parsed.effort ? { effort: parsed.effort } : {}),
+      },
     });
     const scan = await scanSecrets(loaded.project.root, loaded.config);
     for (const warning of scan.warnings) io.err(`sandy: warning: ${warning}\n`);
